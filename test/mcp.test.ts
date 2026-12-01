@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createServer, type ServerOptions } from "../src/mcp/server.js";
@@ -159,6 +159,7 @@ describe("model tools over mcp", () => {
       const refused = await c.callTool({ name: "three_model_build", arguments: { kind: "barrel", textures: false, out, path: dir } });
       expect(refused.isError, out).toBe(true);
       expect(textOf(refused), out).toContain("out must end in .glb");
+      expect(existsSync(join(dir, out)), out).toBe(false);
     }
     expect(textOf(await c.callTool({ name: "three_model_view", arguments: { file: "public/barrel.glb", path: dir } }))).toContain("FRONT");
     const l = await c.callTool({ name: "three_model_lint", arguments: { file: "public/barrel.glb", path: dir } });
