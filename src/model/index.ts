@@ -30,6 +30,7 @@ export { ArchetypeError, type ArchetypeLibrary } from "../archetype/library.js";
 export type { IdentifyResult } from "../archetype/identify.js";
 export type { Brief, KindRef } from "../archetype/brief.js";
 export type { ResolvedArchetype, ArchetypePart } from "../archetype/types.js";
+export { isGlbName } from "./output.js";
 export { buildModel, type BuildRequest, type BuildResult } from "../build/run.js";
 export { allKinds } from "../build/generators/index.js";
 export { SPEC_HELP, SPEC_CHEAT, EXAMPLE_SPEC } from "../build/spec-help.js";

@@ -56,6 +56,7 @@ import {
   formatModelReport,
   formatSetupProblems,
   identify,
+  isGlbName,
   inspectModel,
   lintModelFile,
   modelNeeds,
@@ -1162,7 +1163,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
         });
         const root = projectRootOf(where(a.path));
         const file = relative(root, resolve(root, a.out));
-        if (!file.endsWith(".glb")) return failure("out must end in .glb");
+        if (!isGlbName(file)) return failure("out must end in .glb");
         const id = writeFiles(root, "three_model_build", `build ${r.name}`, [{ file, data: r.glb }]);
         return text(`wrote ${file} (journal #${id}): ${r.summary}\n${formatModelReport(r.report, tier === "premium" ? "full" : "brief")}\nLoad it: (await new GLTFLoader().loadAsync('${file.replace(/^public\//, "/")}')).scene`, r.report.categories.some((c) => c.errors > 0));
       }),

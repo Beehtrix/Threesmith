@@ -71,6 +71,7 @@ import {
   formatRecipes,
   formatSetupProblems,
   identify,
+  isGlbName,
   inspectModel,
   lintModelFile,
   modelNeeds,
@@ -721,6 +722,7 @@ export function buildProgram(): Command {
     .option("--seed <n>")
     .option("--no-textures", "plain colours instead of texture maps")
     .action((kind: string | undefined, o: { out: string; spec?: string; param?: string[]; seed?: string; textures: boolean }) => {
+      if (!isGlbName(o.out)) throw new Error(`--out must end in .glb (got "${o.out}"); model build writes binary glTF`);
       const params = Object.fromEntries(
         (o.param ?? []).map((kv) => {
           const [k, ...rest] = kv.split("=");

@@ -155,6 +155,11 @@ describe("model tools over mcp", () => {
     expect(textOf(await c.callTool({ name: "three_model_brief", arguments: { what: "car" } }))).toContain("car");
     const b = await c.callTool({ name: "three_model_build", arguments: { kind: "barrel", textures: false, out: "public/barrel.glb", path: dir } });
     expect(textOf(b)).toContain("wrote public/barrel.glb");
+    for (const out of ["public/barrel.txt", "public/barrel.gltf", "public/barrel", "public/Barrel.GLB"]) {
+      const refused = await c.callTool({ name: "three_model_build", arguments: { kind: "barrel", textures: false, out, path: dir } });
+      expect(refused.isError, out).toBe(true);
+      expect(textOf(refused), out).toContain("out must end in .glb");
+    }
     expect(textOf(await c.callTool({ name: "three_model_view", arguments: { file: "public/barrel.glb", path: dir } }))).toContain("FRONT");
     const l = await c.callTool({ name: "three_model_lint", arguments: { file: "public/barrel.glb", path: dir } });
     expect(l.isError).toBeFalsy();

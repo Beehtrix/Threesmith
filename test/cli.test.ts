@@ -80,6 +80,22 @@ describe.skipIf(!existsSync("dist/cli.js"))("built cli", () => {
     expect(goodAssetsLimit.status).toBe(0);
   });
 
+  it("model build only writes binary glTF to a .glb name", () => {
+    const dir = project({ "package.json": "{}" });
+    for (const name of ["x.txt", "x.gltf", "x", "Car.GLB"]) {
+      const file = join(dir, name);
+      const bad = spawnSync("node", ["dist/cli.js", "model", "build", "barrel", "--no-textures", "-o", file]);
+      expect(bad.status, name).toBe(2);
+      expect(bad.stderr.toString(), name).toContain(`threesmith: --out must end in .glb (got "${file}"); model build writes binary glTF`);
+      expect(existsSync(file), name).toBe(false);
+    }
+
+    const good = join(dir, "x.glb");
+    const ok = spawnSync("node", ["dist/cli.js", "model", "build", "barrel", "--no-textures", "-o", good]);
+    expect(ok.status).toBe(0);
+    expect(readFileSync(good).subarray(0, 4).toString("latin1")).toBe("glTF");
+  }, 60_000);
+
   it("rejects missing paths before scanning and preserves existing path behavior", () => {
     const missing = join(project({}), "no-such-folder");
     const commands: Array<[string, string[]]> = [
