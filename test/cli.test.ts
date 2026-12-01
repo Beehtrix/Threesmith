@@ -82,7 +82,7 @@ describe.skipIf(!existsSync("dist/cli.js"))("built cli", () => {
 
   it("model build only writes binary glTF to a .glb name", () => {
     const dir = project({ "package.json": "{}" });
-    for (const name of ["x.txt", "x.gltf", "x", "Car.GLB"]) {
+    for (const name of ["x.txt", "x.gltf", "x", "Car.GLB", ".glb"]) {
       const file = join(dir, name);
       const bad = spawnSync("node", ["dist/cli.js", "model", "build", "barrel", "--no-textures", "-o", file]);
       expect(bad.status, name).toBe(2);

@@ -1154,6 +1154,9 @@ export function createServer(options: ServerOptions = {}): McpServer {
     },
     async (a) =>
       guard(() => {
+        const root = projectRootOf(where(a.path));
+        const file = relative(root, resolve(root, a.out));
+        if (!isGlbName(file)) return failure("out must end in .glb");
         const r = buildModel({
           ...(a.kind ? { kind: a.kind } : {}),
           ...(a.spec !== undefined ? { spec: typeof a.spec === "string" ? JSON.parse(a.spec) : a.spec } : {}),
@@ -1161,9 +1164,6 @@ export function createServer(options: ServerOptions = {}): McpServer {
           ...(a.seed !== undefined ? { seed: a.seed } : {}),
           ...(a.textures === false ? { textures: false } : {}),
         });
-        const root = projectRootOf(where(a.path));
-        const file = relative(root, resolve(root, a.out));
-        if (!isGlbName(file)) return failure("out must end in .glb");
         const id = writeFiles(root, "three_model_build", `build ${r.name}`, [{ file, data: r.glb }]);
         return text(`wrote ${file} (journal #${id}): ${r.summary}\n${formatModelReport(r.report, tier === "premium" ? "full" : "brief")}\nLoad it: (await new GLTFLoader().loadAsync('${file.replace(/^public\//, "/")}')).scene`, r.report.categories.some((c) => c.errors > 0));
       }),
