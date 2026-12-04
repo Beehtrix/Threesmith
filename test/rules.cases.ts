@@ -233,8 +233,8 @@ export const CASES: RuleCase[] = [
   },
   {
     id: "missing-target-arg",
-    fire: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst p = mesh.getWorldPosition();\nconst size = new THREE.Box3().setFromObject(mesh).getSize();\n` },
-    quiet: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst v = new THREE.Vector3();\nmesh.getWorldPosition( v );\nconst box = new THREE.Box3().setFromObject(mesh);\nbox.getSize( new THREE.Vector3() );\nbox.getCenter( v );\n// mesh.getWorldPosition();\nconst s = 'mesh.getWorldScale()';\nclass Panel { getSize() { return 1; } getCenter() { return 2; } area() { return this.getSize() * myPanel.getCenter(); } }\n` },
+    fire: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst p = mesh.getWorldPosition();\nconst size = new THREE.Box3().setFromObject(mesh).getSize();\nconsole.log(\`at \${mesh.getWorldScale()}\`);\n` },
+    quiet: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst v = new THREE.Vector3();\nmesh.getWorldPosition( v );\nconst box = new THREE.Box3().setFromObject(mesh);\nbox.getSize( new THREE.Vector3() );\nbox.getCenter( v );\n// mesh.getWorldPosition();\nconst s = 'mesh.getWorldScale()';\nclass Panel { getSize() { return 1; } getCenter() { return 2; } area() { return this.getSize() * myPanel.getCenter(); } }\n`, "b.js": `${T}const box = { getSize() { return 1; } };\nbox.getSize();\n` },
   },
   {
     id: "render-args-swapped",

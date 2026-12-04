@@ -768,10 +768,30 @@ export const SCENE_RULES: Rule[] = [
       const noArgs = String.raw`\s*\(\s*\)`;
       const fixFor = (method: string, recv: string, cls: string, v: string): string =>
         `Create the ${cls} once and pass it: const ${v} = new THREE.${cls}(); ${recv}.${method}( ${v} ); (not every frame, see alloc-in-loop).`;
-      const boxNames = new Set(created(ctx, "Box3").flatMap((c) => (c.name ? [c.name] : [])));
+      const created3 = created(ctx, "Box3");
+      // a template literal keeps its ${ ... } expressions: they run
+      const blankTemplate = (t: string): string => {
+        let out = "`";
+        let depth = 0;
+        for (let i = 1; i < t.length - 1; i++) {
+          const c = t[i] as string;
+          if (depth === 0 && c === "$" && t[i + 1] === "{") {
+            depth = 1;
+            out += "${";
+            i++;
+          } else if (depth > 0) {
+            if (c === "{") depth++;
+            else if (c === "}") depth--;
+            out += c;
+          } else out += c === "\n" ? c : " ";
+        }
+        return out + "`";
+      };
       for (const f of ctx.three) {
         // same offsets as f.text, string contents blanked so a call written inside a string is not reported
-        const code = f.text.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\[\s\S]|[^\\`])*`/g, (s) => s[0] + s.slice(1, -1).replace(/[^\n]/g, " ") + s.slice(-1));
+        const code = f.text.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\[\s\S]|[^\\`])*`/g, (s) => (s[0] === "`" ? blankTemplate(s) : s[0] + s.slice(1, -1).replace(/[^\n]/g, " ") + s.slice(-1)));
+        // a Box3 variable counts only in the file that creates it
+        const boxNames = new Set(created3.flatMap((c) => (c.f === f && c.name ? [c.name] : [])));
         // Object3D methods: these names are specific to three
         for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {
           const method = m[1] as string;
