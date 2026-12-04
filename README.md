@@ -70,7 +70,7 @@ with a brief of the project.
   <sub>Left: the scene as the agent wrote it (3 review errors, 2 asset paths that 404, a black canvas). Right: after <code>threesmith fix</code> and the fixes <code>threesmith doctor</code> listed (<a href="examples/agent-mistakes-fixed">100/100, check passes</a>).</sub>
 </p>
 
-104 review rules pinned to the installed release, the exact API from `node_modules/three`, asset paths resolved like
+105 review rules pinned to the installed release, the exact API from `node_modules/three`, asset paths resolved like
 your server does, shader includes checked against the installed `ShaderChunk`, and an upgrade plan per release.
 
 ### 2. Sees what the page really draws
@@ -105,7 +105,7 @@ Action posts one receipt on the pull request.
 
 | Your agent... | On its own | With Threesmith |
 | --- | --- | --- |
-| writes three.js | `Geometry`, `outputEncoding`, `BoxBufferGeometry`, `examples/js`: old habits | 104 rules pinned to the installed release flag each line with the fix; `fix` does the 23 pure renames |
+| writes three.js | `Geometry`, `outputEncoding`, `BoxBufferGeometry`, `examples/js`: old habits | 105 rules pinned to the installed release flag each line with the fix; `fix` does the 23 pure renames |
 | calls an API | guesses a name or an import path from memory | `three_api` reads `node_modules/three`: signature, deprecation and the right `three/addons/...` path |
 | writes a shader | `#include <encodings_fragment>`, `gl_FragColor` with GLSL3, a `.replace()` on a chunk that is gone | includes checked against the installed `ShaderChunk`, patches that silently do nothing found, renames fixed |
 | loads a model | `/models/Car.glb` that is a 404 on Linux, Draco without a decoder | `three_assets` resolves every path like the server does; `three_decoders` wires the decoders from the installed three |
@@ -128,7 +128,7 @@ Action posts one receipt on the pull request.
 | | Threesmith | A docs MCP server | A generic browser MCP (e.g. Playwright MCP) | By hand |
 | --- | --- | --- | --- | --- |
 | Knows your installed three release | yes, reads `node_modules/three` | usually the latest docs | no | you look it up |
-| Reviews three.js code | 104 rules, pinned to that release | no | no | code review |
+| Reviews three.js code | 105 rules, pinned to that release | no | no | code review |
 | Sees the rendered frame | per object: share, place, hidden, too dark | no | a screenshot | your eyes |
 | Fixes | safe renames only, undoable | no | no | yes |
 | Makes 3D models | 1000 library models and 110 kinds, linted `.glb` | no | no | Blender |
@@ -188,7 +188,7 @@ the doctor, fix in its order) and `threesmith-<skill>` for each skill (`debug`, 
 | `three_scan` | The project map: bundler, framework, three versions, pages, import maps, renderer settings, assets |
 | `three_api` | The exact API in the installed three: signature, deprecation, import path, did-you-mean |
 | `three_search` | Classes, constants and members by part of a name |
-| `three_review` | Score 0-100 from 104 rules pinned to the installed release; `only_new` for fix loops, `code` for unsaved code |
+| `three_review` | Score 0-100 from 105 rules pinned to the installed release; `only_new` for fix loops, `code` for unsaved code |
 | `three_types` | The project's own `tsc --noEmit`, each three.js type error answered from the installed release |
 | `three_fix` | The renames that mean exactly the same, dry run first, undoable |
 | `three_migrate` | Upgrade plan per release (r120 to r188) with file:line, what will look different, a WebGPU readiness report and undoable rewrites |

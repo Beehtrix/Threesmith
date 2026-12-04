@@ -758,6 +758,52 @@ export const SCENE_RULES: Rule[] = [
     },
   },
   {
+    id: "missing-target-arg",
+    category: "correctness",
+    severity: "error",
+    title: "getWorldPosition() and friends called without a target",
+    message: "This method writes into the vector you pass and returns it; called without one it throws a TypeError.",
+    fix: "Create the vector once and pass it: const _p = new THREE.Vector3(); mesh.getWorldPosition( _p ); (not every frame, see alloc-in-loop).",
+    check(ctx, report) {
+      const noArgs = String.raw`\s*\(\s*\)`;
+      const fixFor = (method: string, recv: string, cls: string, v: string): string =>
+        `Create the ${cls} once and pass it: const ${v} = new THREE.${cls}(); ${recv}.${method}( ${v} ); (not every frame, see alloc-in-loop).`;
+      const boxNames = new Set(created(ctx, "Box3").flatMap((c) => (c.name ? [c.name] : [])));
+      for (const f of ctx.three) {
+        // same offsets as f.text, string contents blanked so a call written inside a string is not reported
+        const code = f.text.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\[\s\S]|[^\\`])*`/g, (s) => s[0] + s.slice(1, -1).replace(/[^\n]/g, " ") + s.slice(-1));
+        // Object3D methods: these names are specific to three
+        for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {
+          const method = m[1] as string;
+          const recv = /([\w$]+)\s*$/.exec(code.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0))?.[1] ?? "mesh";
+          const quat = method === "getWorldQuaternion";
+          report(f, m.index ?? 0, { fix: fixFor(method, recv, quat ? "Quaternion" : "Vector3", quat ? "_q" : "_v") });
+        }
+        // Box3 getSize / getCenter are common names, so only on a receiver known to be a Box3
+        const box = (method: string, recv: string, at: number): void => report(f, at, { fix: fixFor(method, recv, "Vector3", method === "getSize" ? "_size" : "_center") });
+        for (const n of boxNames) {
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:this\.)?${esc(n)}\s*\.\s*(getSize|getCenter)${noArgs}`, "g"))) box(m[1] as string, n, m.index ?? 0);
+        }
+        // new Box3( ... ).setFromObject( x ).getSize()
+        for (const m of code.matchAll(newRe("Box3"))) {
+          let at = closeOf(code, (m.index ?? 0) + m[0].length - 1);
+          while (at >= 0) {
+            const next = /^\s*\.\s*([\w$]+)\s*\(/.exec(code.slice(at + 1));
+            if (!next) break;
+            const open = at + 1 + next[0].length - 1;
+            const close = closeOf(code, open);
+            if (close < 0) break;
+            if ((next[1] === "getSize" || next[1] === "getCenter") && !code.slice(open + 1, close).trim()) {
+              box(next[1], "box", at + 1);
+              break;
+            }
+            at = close;
+          }
+        }
+      }
+    },
+  },
+  {
     id: "color-assign-number",
     category: "correctness",
     severity: "error",

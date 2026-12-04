@@ -232,6 +232,11 @@ export const CASES: RuleCase[] = [
     quiet: { "a.js": `${GL}renderer.setSize(window.innerWidth, window.innerHeight);\nwindow.addEventListener('pointermove', (e) => { pointer.x = (e.clientX / window.innerWidth) * 2 - 1; });\n` },
   },
   {
+    id: "missing-target-arg",
+    fire: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst p = mesh.getWorldPosition();\nconst size = new THREE.Box3().setFromObject(mesh).getSize();\n` },
+    quiet: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst v = new THREE.Vector3();\nmesh.getWorldPosition( v );\nconst box = new THREE.Box3().setFromObject(mesh);\nbox.getSize( new THREE.Vector3() );\nbox.getCenter( v );\n// mesh.getWorldPosition();\nconst s = 'mesh.getWorldScale()';\nclass Panel { getSize() { return 1; } getCenter() { return 2; } area() { return this.getSize() * myPanel.getCenter(); } }\n` },
+  },
+  {
     id: "render-args-swapped",
     fire: { "a.js": `${GL}renderer.render(camera, scene);\n` },
     quiet: { "a.js": `${GL}renderer.render(scene, camera);\ncomposer.render(delta);\n` },
