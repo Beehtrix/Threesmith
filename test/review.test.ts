@@ -178,6 +178,26 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("treats a for await block as control flow, not a new function", () => {
+    const body = "class Bounds {\n  box = new THREE.Box3();\n  async run(items) {\n    for await (const item of items) {\n      return this.box.getSize();\n    }\n  }\n}\n";
+    expect(hits(body).map((f) => f.line)).toEqual([7]);
+  });
+
+  it("lets a constructor assignment declare the field regardless of order", () => {
+    const body = "class Bounds {\n  read() { return this.box.getSize(); }\n  constructor() { this.box = new THREE.Box3(); }\n}\nnew Bounds().read();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([4]);
+  });
+
+  it("does not let a later method write claim the field for every call", () => {
+    const body = "class Bounds {\n  box = { getSize: () => 1 };\n  read() { return this.box.getSize(); }\n  reset() { this.box = new THREE.Box3(); }\n}\nnew Bounds().read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("keeps a class field used inside an if block in a method", () => {
+    const body = "class Bounds {\n  box = new THREE.Box3();\n  size(flag) {\n    if (flag) {\n      return this.box.getSize();\n    }\n  }\n}\n";
+    expect(hits(body).map((f) => f.line)).toEqual([7]);
+  });
+
   it("does not let a default parameter unset a Box3 binding", () => {
     const body = "const box = new THREE.Box3();\nfunction identity(box = null) {\n  return box;\n}\nbox.getSize();\n";
     expect(hits(body).map((f) => f.line)).toEqual([7]);

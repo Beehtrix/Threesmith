@@ -172,12 +172,42 @@ function inParameterList(code: string, at: number): boolean {
   return false;
 }
 
+/** True when the block at `start` opens a function or method body, not a control-flow block. */
+/** The `(` matching the `)` that ends just before `start`, or -1. */
+function parenBefore(code: string, start: number): number {
+  let i = start - 1;
+  while (i >= 0 && /\s/.test(code.charAt(i))) i--;
+  if (code.charAt(i) !== ")") return -1;
+  let depth = 0;
+  for (; i >= 0; i--) {
+    if (code.charAt(i) === ")") depth++;
+    else if (code.charAt(i) === "(") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isFunctionBody(code: string, start: number): boolean {
+  const open = parenBefore(code, start);
+  if (open < 0) return false;
+  // `if (...) {`, `for await (...) {` and friends open a block, which does not rebind `this`
+  return !/\b(?:if|for\s+await|for|while|switch|catch|with)\s*$/.test(code.slice(Math.max(0, open - 20), open));
+}
+
+/** True when the block at `start` is a constructor body: assignments there run at initialization. */
+function isConstructorBody(code: string, start: number): boolean {
+  const open = parenBefore(code, start);
+  return open >= 0 && /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 20), open));
+}
+
 /** True when a `this.` at `at` still refers to the instance: not inside an object's own method. */
 function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
   const enclosing = blocks.filter((b) => at > b.start && at < b.end).sort((a, b) => a.end - a.start - (b.end - b.start));
   for (const b of enclosing) {
-    // a `{` after `)` opens a function or method body, which rebinds `this`; `=>` does not
-    if (!/\)\s*\{$/.test(code.slice(Math.max(0, b.start - 4), b.start + 1))) continue;
+    // a `{` after `)` opens a function or method body, which rebinds `this`; `=>` and control blocks do not
+    if (!isFunctionBody(code, b.start)) continue;
     const parent = blocks.filter((p) => p.start < b.start && p.end > b.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
     return Boolean(parent && /\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, parent.start - 200), parent.start)));
   }
@@ -194,6 +224,8 @@ interface BoxBinding {
   end: number;
   box: boolean;
   self: boolean;
+  /** A `this.` binding written directly in the class body, not inside a method. */
+  field: boolean;
 }
 
 /** WebGPURenderer re-uploads DynamicDrawUsage buffers every frame without needsUpdate (renderers/common/Attributes.js). */
@@ -964,8 +996,13 @@ export const SCENE_RULES: Rule[] = [
           // statement must not turn this binding into one
           const rhs = code.slice(rhsAt, rhsAt + 200).trimStart();
           const isBox = /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
-          const scope = self ? (classScope(code, blocks, at) ?? { start: 0, end: code.length }) : scopeAt(code, blocks, at);
-          list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self });
+          const cls = classScope(code, blocks, at);
+          const scope = self ? (cls ?? { start: 0, end: code.length }) : scopeAt(code, blocks, at);
+          // only a field initializer outlives source order; a write inside a method is just a later assignment
+          const inner = scopeAt(code, blocks, at);
+          const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
+          const field = self && (inClassBody || isConstructorBody(code, inner.start));
+          list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field });
           bindingsByName.set(key, list);
           // a class field (`box = new Box3()` directly in the class body) is reached as `this.box` from a method,
           // but a `static` field belongs to the constructor, not to instances
@@ -974,7 +1011,7 @@ export const SCENE_RULES: Rule[] = [
             const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
             if (cls && cls.start === scope.start && !isStatic) {
               const own = bindingsByName.get(`this.${name}`) ?? [];
-              if (!own.some((b) => b.at === at)) own.push({ name, at, start: scope.start, end: scope.end, box: isBox, self: true });
+              if (!own.some((b) => b.at === at)) own.push({ name, at, start: scope.start, end: scope.end, box: isBox, self: true, field: true });
               bindingsByName.set(`this.${name}`, own);
             }
           }
@@ -987,8 +1024,9 @@ export const SCENE_RULES: Rule[] = [
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
-            // an instance field is initialized before any method runs, so its source position does not matter
-            if ((!b.self && b.at > at) || at < b.start || at > b.end) continue;
+            // an instance field is initialized before any method runs, so its source position does not matter;
+            // a write inside a method is an ordinary later assignment and must stay ordered
+            if ((!b.field && b.at > at) || at < b.start || at > b.end) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
             const later = best !== undefined && b.end - b.start === best.end - best.start && b.at > best.at;
             if (best === undefined || narrower || later) best = b;
