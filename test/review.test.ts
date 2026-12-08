@@ -164,6 +164,25 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits('const example = "const box = new THREE.Box3()";\nconst box = { getSize() { return 1; } };\nbox.getSize();\nconsole.log(example);\n')).toEqual([]);
   });
 
+  it("recognises a Box3 whose constructor is on the next line", () => {
+    expect(hits("const box =\n  new THREE.Box3();\nbox.getSize();\n").map((f) => f.line)).toEqual([5]);
+  });
+
+  it("follows a Box3 class field into a method", () => {
+    const cls = "class Bounds {\n  box = new THREE.Box3();\n  size() {\n    return this.box.getSize();\n  }\n}\n";
+    expect(hits(cls).map((f) => f.line)).toEqual([6]);
+  });
+
+  it("keeps same-named Box3 bindings in separate scopes apart", () => {
+    const body = "function bounds() {\n  const box = new THREE.Box3();\n  return box;\n}\nconst box = { getSize: () => 1 };\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("does not let an arrow parameter unset a Box3 binding", () => {
+    const body = "const box = new THREE.Box3();\nconst identity = box => box;\nbox.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([5]);
+  });
+
   it("reports the chained call on its own line, so disable-line covers it", () => {
     const chain = "const size = new THREE.Box3()\n  .setFromObject(mesh)\n  .getSize();\n";
     expect(hits(chain).map((f) => f.line)).toEqual([5]);

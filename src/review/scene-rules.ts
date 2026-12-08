@@ -933,10 +933,12 @@ export const SCENE_RULES: Rule[] = [
           const scope = self ? (classScope(code, blocks, at) ?? { start: 0, end: code.length }) : scopeAt(code, blocks, at);
           list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self });
           bindingsByName.set(key, list);
-          // a class field (`box = new Box3()` directly in the class body) is reached as `this.box` from a method
+          // a class field (`box = new Box3()` directly in the class body) is reached as `this.box` from a method,
+          // but a `static` field belongs to the constructor, not to instances
           if (!self) {
             const cls = classScope(code, blocks, at);
-            if (cls && cls.start === scope.start) {
+            const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
+            if (cls && cls.start === scope.start && !isStatic) {
               const own = bindingsByName.get(`this.${name}`) ?? [];
               if (!own.some((b) => b.at === at)) own.push({ name, at, start: scope.start, end: scope.end, box: isBox, self: true });
               bindingsByName.set(`this.${name}`, own);
@@ -945,8 +947,8 @@ export const SCENE_RULES: Rule[] = [
         };
         for (const n of boxNames) {
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?!=)`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
-          for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?!=)`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
+          for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
