@@ -173,6 +173,21 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(cls).map((f) => f.line)).toEqual([6]);
   });
 
+  it("does not follow a class field into a nested object's own method", () => {
+    const body = "class Bounds {\n  box = new THREE.Box3();\n  read() {\n    const panel = { box: { getSize: () => 1 }, read() { return this.box.getSize(); } };\n    return panel.read();\n  }\n}\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("does not let a default parameter unset a Box3 binding", () => {
+    const body = "const box = new THREE.Box3();\nfunction identity(box = null) {\n  return box;\n}\nbox.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([7]);
+  });
+
+  it("finds a class field declared below the method that reads it", () => {
+    const body = "class Bounds {\n  size() {\n    return this.box.getSize();\n  }\n  box = new THREE.Box3();\n}\nnew Bounds().size();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([5]);
+  });
+
   it("keeps same-named Box3 bindings in separate scopes apart", () => {
     const body = "function bounds() {\n  const box = new THREE.Box3();\n  return box;\n}\nconst box = { getSize: () => 1 };\nbox.getSize();\n";
     expect(hits(body)).toEqual([]);

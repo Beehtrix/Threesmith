@@ -152,6 +152,38 @@ function classScope(code: string, blocks: Block[], at: number): Block | undefine
   return best;
 }
 
+/** True when `at` sits in a function's parameter list, whose defaults belong to that function. */
+function inParameterList(code: string, at: number): boolean {
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    const c = code[i];
+    if (c === ")") depth++;
+    else if (c === "(") {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      const close = closeOf(code, i);
+      if (close < 0 || !/^\s*(?:=>|\{)/.test(code.slice(close + 1))) return false;
+      // `if (`, `while (` and friends are control flow, not parameter lists
+      return !/\b(?:if|while|for|switch|catch|with)\s*$/.test(code.slice(Math.max(0, i - 20), i));
+    }
+  }
+  return false;
+}
+
+/** True when a `this.` at `at` still refers to the instance: not inside an object's own method. */
+function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
+  const enclosing = blocks.filter((b) => at > b.start && at < b.end).sort((a, b) => a.end - a.start - (b.end - b.start));
+  for (const b of enclosing) {
+    // a `{` after `)` opens a function or method body, which rebinds `this`; `=>` does not
+    if (!/\)\s*\{$/.test(code.slice(Math.max(0, b.start - 4), b.start + 1))) continue;
+    const parent = blocks.filter((p) => p.start < b.start && p.end > b.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
+    return Boolean(parent && /\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, parent.start - 200), parent.start)));
+  }
+  return true;
+}
+
 /** A variable (or `this.` property) assigned from `new Box3(...)`, and whether that assignment is a Box3. */
 interface BoxBinding {
   name: string;
@@ -923,6 +955,8 @@ export const SCENE_RULES: Rule[] = [
         const blocks = blocksOf(code);
         const bindingsByName = new Map<string, BoxBinding[]>();
         const addBinding = (name: string, at: number, self: boolean, rhsAt: number): void => {
+          // a `box = null` default in a parameter list belongs to that function, not to the enclosing scope
+          if (!self && inParameterList(code, at)) return;
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
@@ -953,7 +987,8 @@ export const SCENE_RULES: Rule[] = [
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
-            if (b.at > at || at < b.start || at > b.end) continue;
+            // an instance field is initialized before any method runs, so its source position does not matter
+            if ((!b.self && b.at > at) || at < b.start || at > b.end) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
             const later = best !== undefined && b.end - b.start === best.end - best.start && b.at > best.at;
             if (best === undefined || narrower || later) best = b;
@@ -974,7 +1009,10 @@ export const SCENE_RULES: Rule[] = [
           for (const m of code.matchAll(re)) {
             // at the method, not the receiver: the line, and the inline disable comments, belong to the call
             const at = (m.index ?? 0) + m[0].lastIndexOf(m[2] as string);
-            if (resolveBox(n, m.index ?? 0, Boolean(m[1]))?.box) box(m[2] as string, n, at);
+            const self = Boolean(m[1]);
+            // a nested object's own method rebinds `this`, so a class field only applies where `this` is the instance
+            if (self && !thisIsInstance(code, blocks, m.index ?? 0)) continue;
+            if (resolveBox(n, m.index ?? 0, self)?.box) box(m[2] as string, n, at);
           }
         }
         // new Box3( ... ).setFromObject( x ).getSize()
