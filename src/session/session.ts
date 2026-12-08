@@ -1,4 +1,5 @@
 import { diffSnapshots, formatSceneDiff, formatTextures, SNAPSHOT_EVAL, TEXTURES_EVAL, type Snapshot, type TextureReport } from "../check/scene-state.js";
+import { assertPageFolder } from "../check/page.js";
 import { annotateEval, formatLook, judge, lookEval, verdicts, type LookReport } from "../check/look.js";
 import { join, relative, resolve, sep } from "node:path";
 import { findChromium, loadPlaywright, WEBGL_ARGS, WEBGPU_ARGS } from "../check/browser.js";
@@ -160,6 +161,7 @@ export async function startSession(opts: SessionOptions, name = "main"): Promise
   if (replaced) await stopSession(name);
   const pw = await loadPlaywright();
   if (opts.cdp) return attachSession(pw, opts, name, replaced);
+  assertPageFolder(opts.target);
   const isUrl = /^https?:\/\//.test(opts.target);
   const folder = isUrl ? process.cwd() : resolve(opts.target);
   const serveRoot = opts.root ? resolve(opts.root) : folder;

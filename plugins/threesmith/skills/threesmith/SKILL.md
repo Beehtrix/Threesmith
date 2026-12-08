@@ -23,7 +23,9 @@ and look at the page before you say it works.
    optimizes it.
 5. **Before saying it works:** `three_impact` names what your change touches and the checks that prove it. Then
    `three_check` on the page (a folder with `index.html` or the dev server URL) and look at the screenshot, or
-   `three_look` for the frame as text (what is in view, how much, cut, hidden, too dark). Black, empty or wrong:
+   `three_look` for the frame as text (what is in view, how much, cut, hidden, too dark). After placing or scaling
+   objects, `three_layout`: what floats, is sunk, cuts through, z-fights or has the wrong size, and claims such as
+   `"Crate on Table"` (the `layout` skill). Black, empty or wrong:
    `three_inspect` says why per object. To get a look right, `three_tune` the values in a live page and save them
    into the code. Motion: `three_capture` (frames, contact sheet, pops); animation: `three_animation`. On the real
    GPU: `three_session` with `cdp` attaches to the user's own Chrome.

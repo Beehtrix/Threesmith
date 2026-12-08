@@ -7,12 +7,12 @@
     "url": "https://github.com/laaielichter/Threesmith",
     "source": "github"
   },
-  "version": "0.5.0",
+  "version": "0.7.3",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "threesmith",
-      "version": "0.5.0",
+      "version": "0.7.3",
       "transport": {
         "type": "stdio"
       },

@@ -45,5 +45,7 @@ export interface Rule {
   /** Release in which the old API was removed: error when the install is at or past it. */
   removedIn?: number;
   deprecatedIn?: number;
+  /** The rule matches names in code (a renamed or removed API): a match inside a quoted sentence is text, and is skipped. */
+  inCode?: boolean;
   check(ctx: Ctx, report: Report): void;
 }

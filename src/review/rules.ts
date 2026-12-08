@@ -2,11 +2,17 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { suggest } from "../api/lookup.js";
 import { blockAt } from "./source.js";
-import { buildExports, each, inLoops, legacy, loopBodies, ns } from "./parse.js";
+import { buildExports, each, inLoops, legacy, loopBodies, ns, whole } from "./parse.js";
 import { BUFFER_GEOMETRY_ALIAS_RELEASE, BUFFER_GEOMETRY_PREFIXES, REMOVED_CLASSES } from "./renames.js";
 import { SCENE_RULES } from "./scene-rules.js";
 import { SHADER_RULES } from "./shader-rules.js";
 import { TSL_RULES } from "./tsl-rules.js";
+import { R3F_RULES } from "./r3f-rules.js";
+import { PHYSICS_RULES } from "./physics-rules.js";
+import { POSTPROCESSING_RULES } from "./postprocessing-rules.js";
+import { SSR_RULES } from "./ssr-rules.js";
+import { INTERACTION_RULES } from "./interaction-rules.js";
+import { PATCH_RULES } from "./patch-rules.js";
 import type { SourceFile } from "./source.js";
 import type { Ctx, Report, Rule } from "./types.js";
 
@@ -19,7 +25,14 @@ export const RULES: Rule[] = [
   // ---- api: outdated or removed code ----
   legacy("geometry-class", "THREE.Geometry was removed", /\b(?:THREE\.)Geometry\b(?!\w)|new\s+Geometry\s*\(/, "`THREE.Geometry` no longer exists; every geometry is a BufferGeometry.", REMOVED_CLASSES.Geometry!.fix, { removedIn: REMOVED_CLASSES.Geometry!.removedIn }),
   legacy("face3", "THREE.Face3 was removed", /\bFace3\b/, "`Face3` was removed together with Geometry.", REMOVED_CLASSES.Face3!.fix, { removedIn: REMOVED_CLASSES.Face3!.removedIn }),
-  legacy("geometry-vertices", "geometry.vertices / geometry.faces do not exist", /\b(?:geometry|geo|geom)\.(?:vertices|faces)\b/, "BufferGeometry has no `vertices` or `faces` arrays.", "Read geometry.attributes.position (and geometry.index) instead.", { removedIn: 125 }),
+  {
+    ...legacy("geometry-vertices", "geometry.vertices / geometry.faces do not exist", /\b(?:geometry|geo|geom)\.(?:vertices|faces)\b/, "BufferGeometry has no `vertices` or `faces` arrays.", "Read geometry.attributes.position (and geometry.index) instead.", { removedIn: 125 }),
+    check(ctx, report) {
+      // a variable the file itself makes as plain data ({ vertices: [...] }, parsed JSON) is not a three geometry
+      const own = (f: SourceFile, name: string) => new RegExp(String.raw`\b(?:const|let|var)\s+${name}\s*(?::[^=;]{0,80})?=\s*(?:\{|JSON\.parse\b|await\s+[\w$.]+\.json\s*\()`).test(f.text);
+      each(ctx, /\b(geometry|geo|geom)\.(?:vertices|faces)\b/, report, (m, f) => !own(f, m[1] ?? ""));
+    },
+  },
   legacy("compute-face-normals", "computeFaceNormals was removed", /\.computeFaceNormals\s*\(/, "`computeFaceNormals()` belonged to Geometry.", "Call computeVertexNormals() on the BufferGeometry.", { removedIn: 125 }),
   legacy("buffer-geometry-alias", "XBufferGeometry aliases were removed", new RegExp(String.raw`\b(?:${BUFFER_GEOMETRY_PREFIXES})BufferGeometry\b`), "`BoxBufferGeometry` and friends were renamed; the plain name is the BufferGeometry now.", "Drop the 'Buffer': BoxBufferGeometry -> BoxGeometry, PlaneBufferGeometry -> PlaneGeometry, ...", { removedIn: BUFFER_GEOMETRY_ALIAS_RELEASE }),
   legacy("image-utils-load-texture", "ImageUtils.loadTexture was removed", /\bImageUtils\.loadTexture\b/, "`ImageUtils.loadTexture` is gone.", "Use new THREE.TextureLoader().load(url) (or loadAsync).", {}),
@@ -128,7 +141,7 @@ export const RULES: Rule[] = [
     message: "`castShadow`/`receiveShadow` is set but `renderer.shadowMap.enabled = true` is missing, so no shadow will ever draw.",
     fix: "renderer.shadowMap.enabled = true; and set light.castShadow = true on at least one light.",
     check(ctx, report) {
-      if (/shadowMap\s*\.\s*enabled\s*=\s*true|shadowMap\s*:\s*\{[^}]*enabled\s*:\s*true/.test(ctx.all)) return;
+      if (/shadowMap\s*\.\s*enabled\s*=\s*true|shadowMap\s*:\s*\{[^}]*enabled\s*:\s*true/.test(whole(ctx))) return;
       if (!/(?:WebGL|WebGPU)Renderer/.test(ctx.all)) return;
       const f = ctx.three.find((x) => /\.(?:castShadow|receiveShadow)\s*=\s*true/.test(x.text));
       const m = f && /\.(?:castShadow|receiveShadow)\s*=\s*true/.exec(f.text);
@@ -146,9 +159,9 @@ export const RULES: Rule[] = [
       const lit = /\b(?:MeshStandardMaterial|MeshPhysicalMaterial|MeshLambertMaterial|MeshPhongMaterial|MeshToonMaterial)\b/;
       const f = ctx.three.find((x) => lit.test(x.text));
       if (!f) return;
-      if (/\b\w*Light\s*\(|\.environment\s*=|environment\s*:|RoomEnvironment|RGBELoader|HDRLoader|EXRLoader|PMREMGenerator|LightProbe|<(?:ambient|directional|point|spot|hemisphere|rectArea)Light\b|<(?:Environment|Stage|Lightformer)\b/.test(ctx.all)) return;
+      if (/\b\w*Light\s*\(|\.environment\s*=|environment\s*:|RoomEnvironment|RGBELoader|HDRLoader|EXRLoader|PMREMGenerator|LightProbe|<(?:ambient|directional|point|spot|hemisphere|rectArea)Light\b|<(?:Environment|Stage|Lightformer)\b/.test(whole(ctx))) return;
       // a model loader may bring its own lights via KHR_lights_punctual, so only warn without loaders
-      if (/GLTFLoader|FBXLoader|ColladaLoader|OBJLoader/.test(ctx.all)) return;
+      if (/GLTFLoader|FBXLoader|ColladaLoader|OBJLoader/.test(whole(ctx))) return;
       report(f, f.text.search(lit));
     },
   },
@@ -171,7 +184,7 @@ export const RULES: Rule[] = [
     message: "`enableDamping` only works when controls.update() runs every frame.",
     fix: "Call controls.update() inside the animation loop.",
     check(ctx, report) {
-      if (/\b(?:controls|orbit|trackball|fly|pointerlock|transform)\w*\.update\s*\(/i.test(ctx.all)) return;
+      if (/\b(?:controls|orbit|trackball|fly|pointerlock|transform)\w*\.update\s*\(/i.test(whole(ctx))) return;
       each(ctx, /\.enableDamping\s*=\s*true|enableDamping\s*:\s*true/, report);
     },
   },
@@ -185,7 +198,7 @@ export const RULES: Rule[] = [
     check(ctx, report) {
       const f = ctx.three.find((x) => /new\s+(?:\w+\.)?(?:WebGL|WebGPU)Renderer\s*\(/.test(x.text));
       if (!f) return;
-      if (/\.domElement\b|canvas\s*[:,}]|\bcanvas\s*\)/.test(ctx.all) || /<canvas/.test(ctx.files.map((x) => x.raw).join("\n"))) return;
+      if (/\.domElement\b|canvas\s*[:,}]|\bcanvas\s*\)/.test(whole(ctx)) || /<canvas/.test(ctx.files.map((x) => x.raw).join("\n"))) return;
       report(f, f.text.search(/new\s+(?:\w+\.)?(?:WebGL|WebGPU)Renderer\s*\(/));
     },
   },
@@ -199,7 +212,7 @@ export const RULES: Rule[] = [
     check(ctx, report) {
       const f = ctx.three.find((x) => /new\s+(?:\w+\.)?(?:WebGL|WebGPU)Renderer\s*\(/.test(x.text));
       if (!f) return;
-      if (/\.render\s*\(|setAnimationLoop|\.renderAsync\s*\(|EffectComposer|RenderPipeline|PostProcessing/.test(ctx.all)) return;
+      if (/\.render\s*\(|setAnimationLoop|\.renderAsync\s*\(|EffectComposer|RenderPipeline|PostProcessing/.test(whole(ctx))) return;
       report(f, f.text.search(/new\s+(?:\w+\.)?(?:WebGL|WebGPU)Renderer\s*\(/));
     },
   },
@@ -211,7 +224,7 @@ export const RULES: Rule[] = [
     message: "`camera.aspect` is assigned but `camera.updateProjectionMatrix()` is never called, so the picture stays stretched.",
     fix: "After changing aspect (or fov/near/far) call camera.updateProjectionMatrix().",
     check(ctx, report) {
-      if (/updateProjectionMatrix/.test(ctx.all)) return;
+      if (/updateProjectionMatrix/.test(whole(ctx))) return;
       each(ctx, /\.aspect\s*=(?!=)/, report);
     },
   },
@@ -337,7 +350,7 @@ export const RULES: Rule[] = [
     message: "`renderer.setAnimationLoop` is the supported loop: it also runs in WebXR and pauses correctly.",
     fix: "renderer.setAnimationLoop((time) => { ...; renderer.render(scene, camera); });",
     check(ctx, report) {
-      if (/setAnimationLoop/.test(ctx.all)) return;
+      if (/setAnimationLoop/.test(whole(ctx))) return;
       each(ctx, /requestAnimationFrame\s*\(/, report);
     },
   },
@@ -353,9 +366,9 @@ export const RULES: Rule[] = [
     check(ctx, report) {
       const f = ctx.three.find((x) => /new\s+(?:\w+\.)?(?:WebGL|WebGPU)Renderer\s*\(/.test(x.text));
       if (!f || !/PerspectiveCamera|OrthographicCamera/.test(ctx.all)) return;
-      if (/['"]resize['"]|ResizeObserver|\.onresize\b/.test(ctx.all)) return;
+      if (/['"]resize['"]|ResizeObserver|\.onresize\b/.test(whole(ctx))) return;
       // a fixed-size canvas on purpose: setSize with literal numbers and no use of the window size
-      if (/setSize\s*\(\s*\d+\s*,\s*\d+/.test(ctx.all) && !/innerWidth|clientWidth/.test(ctx.all)) return;
+      if (/setSize\s*\(\s*\d+\s*,\s*\d+/.test(ctx.all) && !/innerWidth|clientWidth/.test(whole(ctx))) return;
       report(f, f.text.search(/new\s+(?:\w+\.)?(?:WebGL|WebGPU)Renderer\s*\(/));
     },
   },
@@ -367,7 +380,7 @@ export const RULES: Rule[] = [
     message: "Objects are removed from the scene, but `dispose()` is never called. Geometries, materials and textures stay in GPU memory.",
     fix: "Call geometry.dispose(), material.dispose() and texture.dispose() when you remove an object for good (and renderer.dispose() on teardown).",
     check(ctx, report) {
-      if (/\.dispose\s*\(/.test(ctx.all)) return;
+      if (/\.dispose\s*\(/.test(whole(ctx))) return;
       for (const f of ctx.three) {
         if (f.r3f) continue; // R3F disposes what it unmounts
         const m = /\b(?:scene|group|\w*[gG]roup|\w*[sS]cene)\.(?:remove|clear)\s*\(/.exec(f.text);
@@ -412,6 +425,8 @@ export const RULES: Rule[] = [
   ...SHADER_RULES,
   ...SCENE_RULES,
   ...TSL_RULES,
+  // the framework rules match names in code: a match inside a quoted sentence is text (see inProse)
+  ...[...R3F_RULES, ...PHYSICS_RULES, ...POSTPROCESSING_RULES, ...SSR_RULES, ...INTERACTION_RULES, ...PATCH_RULES].map((r) => ({ inCode: true, ...r })),
 ];
 
 function addonFileExists(root: string, rel: string): boolean {

@@ -4,6 +4,7 @@ import { ALL_TOOLS } from "../src/mcp/toolsets.js";
 import { LEAN_TOOLS } from "../src/mcp/lean.js";
 import { HOOK_EVENTS } from "../src/hooks/hooks.js";
 import { buildProgram } from "../src/program.js";
+import { RULES } from "../src/review/rules.js";
 
 const plugin = (dir: string): string[] => readdirSync(`plugins/threesmith/${dir}`).filter((f) => !f.startsWith("."));
 
@@ -60,6 +61,18 @@ describe("manifests", () => {
       ["plugins/threesmith/README.md", /empty means all (\d+)\)/],
     ];
     for (const [file, re] of places) expect(Number(re.exec(readFileSync(file, "utf8"))?.[1]), `${file} ${re}`).toBe(n);
+  });
+
+  it("states the real rule count everywhere it is written", () => {
+    const files = ["README.md", "docs/cli.md", "docs/index.html", "docs/llms.txt", "package.json", "gemini-extension.json", "plugins/threesmith/.claude-plugin/plugin.json", "plugins/threesmith/README.md", "server.json"];
+    let seen = 0;
+    for (const file of files) {
+      for (const m of readFileSync(file, "utf8").matchAll(/(?:\b|all )(\d{2,4}) (?:review )?rules\b|\((\d{2,4}) rules\b/g)) {
+        seen++;
+        expect(Number(m[1] ?? m[2]), `${file}: ${m[0]}`).toBe(RULES.length);
+      }
+    }
+    expect(seen).toBeGreaterThanOrEqual(11);
   });
 
   it("names every CLI command in the README and llms.txt command lists", () => {

@@ -262,6 +262,23 @@
       ]
     },
     {
+      "id": "rendering/opacity-needs-transparent",
+      "topic": "rendering",
+      "title": "Opacity does nothing unless the material is transparent",
+      "symptom": "You set the opacity below 1, in the material options or later, and the object stays solid: nothing changes on screen.",
+      "cause": "Opacity only blends when transparent is true. Without it the material is drawn in the opaque pass with blending off, so the opacity value only tints the colour.",
+      "fix": "Set transparent true together with the opacity. For glass or particles also set depthWrite false, as the transparent sorting lesson explains; for a cutout use alphaTest instead, as the alpha cutout lesson explains. There is no extra step after flipping transparent before the first render.",
+      "test": "Run threesmith check on the page and compare the screenshot with the one from before the change: the object must look see-through. Or inspect the material in the live inspector and confirm the object turns see-through while the opacity stays below 1.",
+      "tags": [
+        "opacity",
+        "transparent",
+        "see through",
+        "glass",
+        "fade",
+        "alpha"
+      ]
+    },
+    {
       "id": "rendering/plane-faces-one-way",
       "topic": "rendering",
       "title": "A plane is visible from one side only, and PlaneGeometry stands upright",

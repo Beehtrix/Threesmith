@@ -79,6 +79,11 @@ export interface LoadedGltf {
 }
 
 const GLB_MAGIC = 0x46546c67;
+
+/** UTF-8 text of glTF JSON bytes, decoded as three's GLTFLoader and gltf-transform do (TextDecoder drops a leading BOM). */
+export function jsonText(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes);
+}
 const CHUNK_JSON = 0x4e4f534a;
 const CHUNK_BIN = 0x004e4942;
 
@@ -123,7 +128,7 @@ function loadGlb(file: string, data: Buffer, dir: string): LoadedGltf {
     const type = data.readUInt32LE(pos + 4);
     const body = data.subarray(pos + 8, pos + 8 + size);
     if (body.length < size) throw new ModelError(`${file}: GLB is truncated`);
-    if (type === CHUNK_JSON && !json) json = parseJson(file, body.toString("utf8"));
+    if (type === CHUNK_JSON && !json) json = parseJson(file, jsonText(body));
     else if (type === CHUNK_BIN && !bin) bin = body;
     pos += 8 + size + ((4 - (size % 4)) % 4);
   }
@@ -133,7 +138,7 @@ function loadGlb(file: string, data: Buffer, dir: string): LoadedGltf {
 }
 
 function loadText(file: string, data: Buffer, dir: string): LoadedGltf {
-  const json = parseJson(file, data.toString("utf8"));
+  const json = parseJson(file, jsonText(data));
   const buffers = (json.buffers ?? []).map((b) => resolveBuffer(file, b.uri, dir, isFallback(b)));
   return { file, bytes: data.length, json, buffers, dir };
 }
@@ -163,7 +168,80 @@ function parseJson(file: string, text: string): Gltf {
     if (!Array.isArray(list)) throw new ModelError(`${file}: "${key}" must be a list`);
     if (list.some((entry) => typeof entry !== "object" || entry === null)) throw new ModelError(`${file}: "${key}" must be a list of objects`);
   }
+  const depth = nodeDepth(json);
+  if (depth > MAX_NODE_DEPTH) throw new ModelError(`${file}: the node tree is ${depth.toLocaleString("en-US")} levels deep (Threesmith reads up to ${MAX_NODE_DEPTH}): a tree this deep is a broken export, not a model`);
   return json;
+}
+
+/** Node trees deeper than this are refused: every reader would have to walk them, and three.js itself recurses. */
+export const MAX_NODE_DEPTH = 512;
+
+/** The length of the longest parent-to-child chain of nodes. Without recursion; a loop of nodes counts once. */
+export function nodeDepth(json: { nodes?: unknown }): number {
+  const nodes = Array.isArray(json.nodes) ? (json.nodes as ({ children?: unknown } | null)[]) : [];
+  const kids = (i: number): number[] => {
+    const c = nodes[i]?.children;
+    return Array.isArray(c) ? c.filter((k): k is number => Number.isInteger(k) && k >= 0 && k < nodes.length) : [];
+  };
+  const isChild = new Uint8Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) for (const k of kids(i)) isChild[k] = 1;
+  const depth = new Int32Array(nodes.length);
+  let deepest = 0;
+  // roots first, then whatever is only reachable through a loop
+  for (const pass of [0, 1]) {
+    for (let start = 0; start < nodes.length; start++) {
+      if (depth[start] || (pass === 0 && isChild[start])) continue;
+      depth[start] = 1;
+      const stack = [start];
+      while (stack.length) {
+        const i = stack.pop() as number;
+        const d = depth[i] as number;
+        if (d > deepest) deepest = d;
+        for (const k of kids(i)) {
+          if (depth[k]) continue;
+          depth[k] = d + 1;
+          stack.push(k);
+        }
+      }
+    }
+  }
+  return deepest;
+}
+
+/**
+ * A cheap look at a model file before anything reads it in full: is it empty, is the GLB header right and as long
+ * as it says, is the JSON a glTF 2 object, is the node tree sane. Returns what is wrong, or undefined.
+ * `broken` marks the damage that makes strict readers fall over (a length that lies, a tree too deep).
+ */
+export function modelProblem(bytes: Uint8Array, name: string): { message: string; broken: boolean } | undefined {
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (data.length === 0) return { message: "the file is empty (0 bytes)", broken: true };
+  let text: string;
+  const glb = /\.glb$/i.test(name) || (data.length >= 4 && data.readUInt32LE(0) === GLB_MAGIC);
+  if (glb) {
+    if (data.length < 12 || data.readUInt32LE(0) !== GLB_MAGIC) return { message: `not a GLB file (${data.length < 12 ? `only ${data.length} bytes` : "it does not start with glTF"})`, broken: true };
+    const version = data.readUInt32LE(4);
+    if (version !== 2) return { message: `GLB version ${version} is not supported (three.js reads version 2)`, broken: false };
+    const declared = data.readUInt32LE(8);
+    if (declared !== data.length) return { message: `the GLB header says ${declared.toLocaleString("en-US")} bytes, the file has ${data.length.toLocaleString("en-US")} (${declared > data.length ? "cut off: an unfinished download or copy" : "damaged, or something was appended"})`, broken: true };
+    if (data.length < 20) return { message: "the GLB has no JSON chunk", broken: true };
+    const size = data.readUInt32LE(12);
+    if (data.readUInt32LE(16) !== CHUNK_JSON) return { message: "the first chunk of the GLB is not JSON", broken: true };
+    if (size === 0 || 20 + size > data.length) return { message: `the JSON chunk of the GLB is ${size === 0 ? "empty" : "longer than the file"}`, broken: true };
+    text = jsonText(data.subarray(20, 20 + size));
+  } else text = jsonText(data);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    return { message: `its JSON does not parse (${(e as Error).message.slice(0, 120)})`, broken: false };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { message: `not a glTF file: its JSON is ${parsed === null ? "null" : Array.isArray(parsed) ? "a list" : `a ${typeof parsed}`}, not an object`, broken: true };
+  const version = (parsed as Gltf).asset?.version;
+  if (typeof version !== "string" || !version.startsWith("2")) return { message: version === undefined ? "not a glTF 2.0 file (no asset.version)" : `glTF version ${String(version).slice(0, 20)} is not supported (need 2.x)`, broken: false };
+  const depth = nodeDepth(parsed as Gltf);
+  if (depth > MAX_NODE_DEPTH) return { message: `the node tree is ${depth.toLocaleString("en-US")} levels deep (Threesmith reads up to ${MAX_NODE_DEPTH}): a tree this deep is a broken export, not a model`, broken: true };
+  return undefined;
 }
 
 function resolveBuffer(file: string, uri: string | undefined, dir: string, fallback = false): Buffer {

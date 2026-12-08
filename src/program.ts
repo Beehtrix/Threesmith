@@ -5,6 +5,7 @@ import { formatModelCode, modelCode } from "./model/code.js";
 import { publicDirOf } from "./scan/assets.js";
 import { formatOutline, live, outline } from "./tsl/tsl.js";
 import { formatLook, look } from "./check/look.js";
+import { AUTO_CHECKS, formatLayout, layout, parseLayoutSpec, type LayoutRule } from "./check/layout.js";
 import { formatImpact, impact } from "./impact/impact.js";
 import { applyDream, apiHintFor, dream, formatApply, formatDream, markDreamed } from "./dream/dream.js";
 import { recordApiMiss, recordUnexplained } from "./dream/signals.js";
@@ -32,7 +33,7 @@ import { decoderWrites, decodersBroken, formatDecoders, planDecoders } from "./d
 import { formatOptimize, formatValidation, optimizeGltf, validateGltf } from "./gltf/gltf.js";
 import { collect } from "./review/source.js";
 import { RULES } from "./review/rules.js";
-import { formatJournal, formatUndo, readJournal, undoJournal, writeFiles } from "./project/journal.js";
+import { assertInsideReal, formatJournal, formatUndo, readJournal, undoJournal, writeFiles } from "./project/journal.js";
 import { applyFeedback, formatLearned } from "./learn/feedback.js";
 import { envFlag } from "./mcp/toolsets.js";
 import { formatMigrateWrite, migrateWrite } from "./migrate/write.js";
@@ -40,9 +41,9 @@ import { formatMigrate } from "./migrate/format.js";
 import { checkTypes, formatTypes } from "./types/types.js";
 import { toSarif } from "./review/sarif.js";
 import { LESSON_TOPICS } from "./lessons/types.js";
-import { findLesson, lessonsForError, lessonsForRule, searchLessons } from "./lessons/search.js";
+import { findLesson, lessonsForError, lessonsForRule, searchLessons, suggestLessonIds } from "./lessons/search.js";
 import { formatLesson, formatLessonList } from "./lessons/format.js";
-import { recordLessonFeedback } from "./lessons/local.js";
+import { readLocal, recordLessonFeedback } from "./lessons/local.js";
 import type { PageOptions } from "./check/page.js";
 import { parsePlaySteps, type PlayStep } from "./check/steps.js";
 import { clockSettings } from "./check/clock.js";
@@ -74,6 +75,7 @@ import {
   inspectModel,
   isGlbOut,
   lintModelFile,
+  modelJson,
   modelNeeds,
   recipeSpec,
   viewModel,
@@ -81,6 +83,13 @@ import {
 import { formatCompact } from "./review/compact.js";
 import { join, relative, resolve } from "node:path";
 import { statSync } from "node:fs";
+import { basename } from "node:path";
+import { formatRender, renderModel, RENDER_LIMITS } from "./model/render.js";
+import { safeName } from "./check/util.js";
+import { compileShaders, formatShaders } from "./check/shaders.js";
+import { LOAD_BUDGET_KEYS, splitBudget } from "./check/load.js";
+import { formatTrace, trace } from "./check/trace.js";
+import type { PerfBudget } from "./check/perf.js";
 
 const ascii = useAscii();
 
@@ -306,8 +315,17 @@ export function buildProgram(): Command {
     .option("--ignore <text...>", "console messages containing this text are ignored")
     .option("--seed <n>", "deterministic clock: seed Math.random and pause time, so waits become fixed frames and every run draws the same pixels")
     .option("--fixed-dt <ms>", "deterministic clock: ms per frame (default 16.67)")
+    .option("--a11y", "also check canvas accessibility: a text alternative, motion with prefers-reduced-motion, keyboard reach (never fails the check)")
+    .option("--shaders", "no page run: compile every ShaderMaterial / RawShaderMaterial string in the source (target: project folder or a file) with the installed three and map errors to file:line")
     .option("--json", "JSON output")
-    .action(async (target: string, o: { entry: string; root?: string; wait: string; width: string; height: string; baseline?: string; updateBaseline?: boolean; tolerance: string; webgpu?: boolean; inspect?: boolean; steps?: string; ignore?: string[]; seed?: string; fixedDt?: string; json?: boolean }) => {
+    .action(async (target: string, o: { entry: string; root?: string; wait: string; width: string; height: string; baseline?: string; updateBaseline?: boolean; tolerance: string; webgpu?: boolean; inspect?: boolean; steps?: string; ignore?: string[]; seed?: string; fixedDt?: string; shaders?: boolean; a11y?: boolean; json?: boolean }) => {
+      if (o.shaders) {
+        existingPath(target);
+        const sr = await compileShaders({ path: target });
+        out(o.json ? JSON.stringify(sr, null, 2) : formatShaders(sr));
+        if (!sr.ok) process.exitCode = 1;
+        return;
+      }
       const wait = numberBetween("--wait", o.wait, 0);
       const width = positiveInt("--width", o.width);
       const height = positiveInt("--height", o.height);
@@ -326,6 +344,7 @@ export function buildProgram(): Command {
         ...(o.updateBaseline ? { updateBaseline: true } : {}),
         ...(o.webgpu ? { webgpu: true } : {}),
         ...(o.ignore ? { ignore: o.ignore } : {}),
+        ...(o.a11y ? { a11y: true } : {}),
         ...clockFrom(o),
       });
       out(o.json ? JSON.stringify(r, null, 2) : formatCheck(r));
@@ -363,8 +382,9 @@ export function buildProgram(): Command {
     .option("--size <px>", "width of the measuring frame (64..320)", "160")
     .option("--seed <n>", "deterministic clock: seed for Math.random")
     .option("--annotate <file>", "also write the frame with numbered boxes and names to this .png")
+    .option("--overdraw [n]", 'also count the surfaces on each pixel (additive pass): average and max layers, the share of the frame above n layers (default 4), the objects that fill the most; claims "overdraw avg <= 2.5"')
     .option("--json", "JSON output")
-    .action(async (target: string, o: { entry: string; root?: string; wait: string; steps?: string; expect?: string[]; size: string; seed?: string; annotate?: string; json?: boolean }) => {
+    .action(async (target: string, o: { entry: string; root?: string; wait: string; steps?: string; expect?: string[]; size: string; seed?: string; annotate?: string; overdraw?: string | boolean; json?: boolean }) => {
       const r = await look({
         target,
         entry: o.entry,
@@ -375,10 +395,59 @@ export function buildProgram(): Command {
         ...(o.expect?.length ? { expect: o.expect } : {}),
         ...(o.seed !== undefined ? { seed: positiveInt("--seed", o.seed) } : {}),
         ...(o.annotate ? { annotate: true } : {}),
+        ...(o.overdraw === undefined || o.overdraw === false ? {} : { overdraw: o.overdraw === true ? true : wholeNumberBetween("--overdraw", o.overdraw, 1, 254) }),
       });
       if (o.annotate && r.image) writeFileSync(o.annotate, r.image);
-      out(o.json ? JSON.stringify({ ok: r.ok, report: r.report, verdicts: r.verdicts, claims: r.claims }, null, 2) : formatLook(r));
+      out(o.json ? JSON.stringify({ ok: r.ok, report: r.report, verdicts: r.verdicts, claims: r.claims, ...(r.overdraw ? { overdraw: r.overdraw } : {}) }, null, 2) : formatLook(r));
       if (!r.ok) process.exitCode = 1;
+    });
+
+  program
+    .command("layout")
+    .description("Is the world built right: objects that float, are sunk, cut through each other, z-fight or are far off their real size, with the move that fixes each; layout claims for CI")
+    .argument("<target>", "folder with the page, or an http(s) URL")
+    .option("--entry <file>", "HTML file inside the folder (default index.html)")
+    .option("--root <dir>", "folder to serve, when the page needs files above its own folder")
+    .option("--width <px>", "viewport width")
+    .option("--height <px>", "viewport height")
+    .option("--wait <ms>", "let the scene run this long (default 1500)")
+    .option("--steps <json|file>", "steps before reading the scene, as JSON (see play)")
+    .option("--expect <claim...>", '"Crate on Table" "Lamp left of Bench" "Robot faces camera" "Car upright" "Car real size" "Tree height 4..12" "count Tree* >= 3" "car visible >= 5%"')
+    .option("--spec <file>", "JSON spec: {expect, allow, checks, tolerance, wait, steps, seed, entry, root}; options given here win")
+    .option("--allow <glob...>", "objects the automatic checks leave alone (Drone, Cloud*)")
+    .option("--checks <list>", "automatic checks to run, comma separated: floating, sunk, intersecting, z-fighting, scale, black (default all)")
+    .option("--no-auto", "only judge the claims")
+    .option("--tolerance <n>", "distance that still counts as touching, in scene units (default 0.1% of the scene's size)")
+    .option("--max-objects <n>", "objects to check at most, the largest first (1..200, default 60)")
+    .option("--seed <n>", "deterministic clock: seed for Math.random")
+    .option("--strict", "exit 1 on any finding, not only on a failed claim")
+    .option("--json", "JSON output")
+    .action(async (target: string, o: { entry?: string; root?: string; width?: string; height?: string; wait?: string; steps?: string; expect?: string[]; spec?: string; allow?: string[]; checks?: string; auto: boolean; tolerance?: string; maxObjects?: string; seed?: string; strict?: boolean; json?: boolean }) => {
+      const spec = o.spec ? parseLayoutSpec(readFileSync(o.spec, "utf8"), o.spec) : {};
+      // a root in the spec is relative to the spec file
+      if (o.spec && spec.root) spec.root = resolve(dirname(o.spec), spec.root);
+      const checks = o.checks?.split(",").map((c) => c.trim()).filter(Boolean);
+      for (const c of checks ?? []) if (!(AUTO_CHECKS as readonly string[]).includes(c)) throw new Error(`--checks: unknown check "${c}" (${AUTO_CHECKS.join(", ")})`);
+      const width = o.width ?? (spec.width !== undefined ? String(spec.width) : undefined);
+      const height = o.height ?? (spec.height !== undefined ? String(spec.height) : undefined);
+      const r = await layout({
+        target,
+        ...((o.entry ?? spec.entry) ? { entry: o.entry ?? spec.entry } : {}),
+        ...((o.root ?? spec.root) ? { root: o.root ?? spec.root } : {}),
+        ...(width !== undefined ? { width: positiveInt("--width", width) } : {}),
+        ...(height !== undefined ? { height: positiveInt("--height", height) } : {}),
+        ...(o.wait !== undefined ? { wait: numberBetween("--wait", o.wait, 0, 30000) } : spec.wait !== undefined ? { wait: spec.wait } : {}),
+        ...(o.steps ? { steps: parsePlaySteps(JSON.parse(o.steps.trim().startsWith("[") || o.steps.trim().startsWith("{") ? o.steps : readFileSync(o.steps, "utf8"))) } : spec.steps ? { steps: spec.steps } : {}),
+        expect: [...(spec.expect ?? []), ...(o.expect ?? [])],
+        allow: [...(spec.allow ?? []), ...(o.allow ?? [])],
+        ...((checks ?? spec.checks) ? { checks: (checks ?? spec.checks) as LayoutRule[] } : {}),
+        ...(o.auto === false ? { auto: false } : {}),
+        ...(o.tolerance !== undefined ? { tolerance: numberBetween("--tolerance", o.tolerance, 0, 1e6) } : spec.tolerance !== undefined ? { tolerance: spec.tolerance } : {}),
+        maxObjects: o.maxObjects !== undefined ? wholeNumberBetween("--max-objects", o.maxObjects, 1, 200) : (spec.maxObjects ?? 60),
+        ...(o.seed !== undefined ? { seed: wholeNumberBetween("--seed", o.seed, 0, 2 ** 31) } : spec.seed !== undefined ? { seed: spec.seed } : {}),
+      });
+      out(o.json ? JSON.stringify({ ok: r.ok, clean: r.clean, url: r.url, findings: r.findings, claims: r.claims, facts: r.facts, issues: r.issues }, null, 2) : formatLayout(r, { maxObjects: 20 }));
+      if (!r.ok || (o.strict && !r.clean)) process.exitCode = 1;
     });
 
   program
@@ -526,15 +595,27 @@ export function buildProgram(): Command {
   )
     .option("--step <json...>", "steps before measuring (see play)")
     .option("--seconds <n>", `how long to measure, ${PERF_SECONDS.min} to ${PERF_SECONDS.max}`, "5")
-    .option("--budget <list>", "limits, e.g. frameMs=20,calls=200,triangles=500000,textures=64")
+    .option("--budget <list>", "limits, e.g. frameMs=20,calls=200,triangles=500000,textures=64; load limits (they turn --load on): firstFrameMs=3000,longTaskMs=200,blockingMs=600,shaderMs=500,loadKb=8000,scriptKb=900,modelKb=4000,textureKb=3000,requests=60")
     .option("--name <name>", "name for the comparison with the last run")
     .option("--no-save", "do not keep this run")
+    .option("--load", "also measure the load: time to the first non-blank frame, waits on shader compiles, long tasks, bytes per asset type")
+    .option("--trace", "instead of measuring: list the draw calls of one frame (object, material, program, geometry, state changes) with instancing, merge and redundant-state hints")
+    .option("--trace-offset <n>", "with --trace: first draw to list", "0")
+    .option("--trace-limit <n>", "with --trace: draws to list (1 to 200)", "40")
     .option("--json", "JSON output")
-    .action(async (target: string, o: { step?: string[]; seconds: string; budget?: string; name?: string; save: boolean; json?: boolean } & Record<string, string | boolean | undefined>) => {
+    .action(async (target: string, o: { step?: string[]; seconds: string; budget?: string; name?: string; save: boolean; load?: boolean; trace?: boolean; traceOffset: string; traceLimit: string; json?: boolean } & Record<string, string | boolean | undefined>) => {
       const seconds = numberBetween("--seconds", o.seconds, PERF_SECONDS.min, PERF_SECONDS.max);
       const steps = stepsFrom(o.step);
-      const budget = budgetFrom(o.budget, PERF_BUDGET_KEYS);
-      const r = await perf({ ...pageFrom(target, o as never), seconds, ...(steps ? { steps } : {}), ...(budget ? { budget } : {}), ...(o.name ? { name: o.name } : {}), save: o.save });
+      if (o.trace) {
+        const t = await trace({ ...pageFrom(target, o as never), ...(steps ? { steps } : {}), offset: wholeNumberBetween("--trace-offset", o.traceOffset, 0, 1_000_000), limit: wholeNumberBetween("--trace-limit", o.traceLimit, 1, 200) });
+        out(o.json ? JSON.stringify(t, null, 2) : formatTrace(t));
+        if (!t.ok) process.exitCode = 1;
+        return;
+      }
+      const both = splitBudget(budgetFrom(o.budget, [...PERF_BUDGET_KEYS, ...LOAD_BUDGET_KEYS]));
+      const budget = Object.keys(both.rest).length ? (both.rest as PerfBudget) : undefined;
+      const loadBudget = Object.keys(both.load).length ? both.load : undefined;
+      const r = await perf({ ...pageFrom(target, o as never), seconds, ...(steps ? { steps } : {}), ...(budget ? { budget } : {}), ...(loadBudget ? { loadBudget } : {}), ...(o.load ? { load: true } : {}), ...(o.name ? { name: o.name } : {}), save: o.save });
       out(o.json ? JSON.stringify(r, null, 2) : formatPerf(r));
       if (!r.ok) process.exitCode = 1;
     });
@@ -619,7 +700,7 @@ export function buildProgram(): Command {
 
   program
     .command("build")
-    .description("Run the project's build, check the output (copies of three, missing assets, sub-path URLs, decoders) and open the built page headless")
+    .description("Run the project's build, check the output (copies of three and its bytes per addon, imports that block tree-shaking, missing assets, sub-path URLs, decoders) and open the built page headless")
     .argument("[path]", "project directory", ".")
     .option("--script <name>", "package.json script", "build")
     .option("--out <dir>", "output folder (default from the bundler config)")
@@ -633,7 +714,7 @@ export function buildProgram(): Command {
       if (!r.ok) process.exitCode = 1;
     });
 
-  const model = program.command("model").description("3D models for three.js without Blender: inspect, view, lint, identify, brief, spec, kinds, recipes, library, build");
+  const model = program.command("model").description("3D models for three.js without Blender: code, inspect, needs, view, render, lint, identify, brief, spec, kinds, recipes, library, build");
   model
     .command("code")
     .description("Code that loads a .glb with the decoders it needs and hands back its parts, materials and animations: an ES module, or a React Three Fiber component (--r3f)")
@@ -657,10 +738,12 @@ export function buildProgram(): Command {
     .description("What is in a .glb/.gltf and which three.js loaders and decoders it needs")
     .argument("<file>")
     .option("--full", "every node, material and texture")
-    .option("--json", "JSON output")
-    .action((file: string, o: { full?: boolean; json?: boolean }) => {
+    .option("--json", "JSON output (without the vertex and index arrays; lists cut at --limit)")
+    .option("--raw", "with --json: also every position, normal and index (megabytes)")
+    .option("--limit <n>", "with --json: most nodes, primitives, materials and textures listed", "100")
+    .action((file: string, o: { full?: boolean; json?: boolean; raw?: boolean; limit: string }) => {
       const info = inspectModel(file);
-      out(o.json ? JSON.stringify({ ...info, needs: modelNeeds(info) }, null, 2) : `${formatModelInfo(info, o.full ? "full" : "brief")}\n${formatModelNeeds(modelNeeds(info))}`);
+      out(o.json ? JSON.stringify({ ...modelJson(info, { ...(o.raw ? { raw: true } : {}), limit: positiveInt("--limit", o.limit) }), needs: modelNeeds(info) }, null, o.raw ? 0 : 1) : `${formatModelInfo(info, o.full ? "full" : "brief")}\n${formatModelNeeds(modelNeeds(info))}`);
     });
   model
     .command("needs")
@@ -758,6 +841,39 @@ export function buildProgram(): Command {
       if (!all.length) process.exitCode = 1;
     });
   model
+    .command("render")
+    .description("A turntable picture of a .glb/.gltf drawn by the project's three.js: N views around the model on one contact sheet, fixed lighting")
+    .argument("<file>")
+    .option("--views <n>", "views around the model, 1 to 16", "8")
+    .option("--size <px>", "pixels per view, 64 to 512", "256")
+    .option("--elevation <deg>", "camera height above the horizon, -80 to 80", "20")
+    .option("--three <dir>", "the three package to draw with (default: node_modules/three above the model)")
+    .option("-o, --out <file>", "where to write the .png (default: .threesmith/renders/<name>.png in the project)")
+    .option("--json", "JSON output (without the picture bytes)")
+    .action(async (file: string, o: { views: string; size: string; elevation: string; three?: string; out?: string; json?: boolean }) => {
+      const views = numberBetween("--views", o.views, RENDER_LIMITS.views[0], RENDER_LIMITS.views[1]);
+      const size = numberBetween("--size", o.size, RENDER_LIMITS.size[0], RENDER_LIMITS.size[1]);
+      const elevation = numberBetween("--elevation", o.elevation, RENDER_LIMITS.elevation[0], RENDER_LIMITS.elevation[1]);
+      if (!Number.isInteger(views) || !Number.isInteger(size)) throw new Error("--views and --size must be whole numbers");
+      if (o.out !== undefined && !o.out.toLowerCase().endsWith(".png")) throw new Error(`--out must end in .png (got "${o.out}"); model render writes a PNG`);
+      existingPath(file);
+      // where the picture goes is settled before the browser starts: a link that leaves the project stops here
+      const outRoot = projectRootOf(dirname(resolve(o.out ?? file)));
+      const where = o.out ?? join(outRoot, ".threesmith", "renders", `${safeName(basename(file).replace(/\.gl(?:b|tf)$/i, ""))}.png`);
+      assertInsideReal(outRoot, resolve(where), relative(outRoot, resolve(where)));
+      const r = await renderModel(file, { views, size, elevation, ...(o.three ? { three: o.three } : {}) });
+      if (r.sheet) {
+        if (o.out) writeFiles(outRoot, "model render", `render ${relative(outRoot, resolve(file))}`, [{ file: relative(outRoot, resolve(o.out)), data: r.sheet }]);
+        else {
+          mkdirSync(dirname(where), { recursive: true });
+          writeFileSync(where, r.sheet);
+        }
+      }
+      const { sheet: _sheet, ...rest } = r;
+      out(o.json ? JSON.stringify({ ...rest, ...(r.sheet ? { picture: where } : {}) }, null, 2) : formatRender(r, r.sheet ? where : undefined));
+      if (!r.ok) process.exitCode = 1;
+    });
+  model
     .command("build")
     .description("Build a .glb from a kind or a spec file (undoable with threesmith undo)")
     .argument("[kind]", "a ready-made kind, or a library asset id (threesmith model library)")
@@ -801,11 +917,14 @@ export function buildProgram(): Command {
     .option("--impact <ref>", "also say what the change touches against this git ref (e.g. origin/main)")
     .option("--junit <file>", "write the scenario results as JUnit XML")
     .option("--sarif <file>", "write the review findings as SARIF 2.1.0")
+    .option("--budget <list>", "also measure the --check page and fail over a limit: frameMs, calls, triangles, textures, geometries, programs, and the load: firstFrameMs, longTaskMs, blockingMs, shaderMs, loadKb, scriptKb, modelKb, textureKb, requests (e.g. firstFrameMs=3000,loadKb=8000,calls=200)")
     .option("--summary <file>", "append the markdown receipt to this file (use $GITHUB_STEP_SUMMARY)")
     .option("--out <file>", "write the markdown receipt to this file")
     .option("--json", "JSON output")
-    .action(async (path: string, o: { three?: string; minScore?: string; failOn: string; check?: string; entry: string; root?: string; baseline?: string; updateBaseline?: boolean; wait: string; disable?: string; scenarios: boolean; compare?: string; impact?: string; junit?: string; sarif?: string; summary?: string; out?: string; json?: boolean }) => {
+    .action(async (path: string, o: { three?: string; minScore?: string; failOn: string; check?: string; entry: string; root?: string; baseline?: string; updateBaseline?: boolean; wait: string; disable?: string; scenarios: boolean; compare?: string; impact?: string; junit?: string; sarif?: string; summary?: string; out?: string; json?: boolean; budget?: string }) => {
       existingPath(path);
+      const ciBudget = o.budget !== undefined ? splitBudget(budgetFrom(o.budget, [...PERF_BUDGET_KEYS, ...LOAD_BUDGET_KEYS])) : undefined;
+      if (ciBudget && !o.check) throw new Error("--budget needs --check <target>: the page to measure");
       const disable = o.disable ? parseRuleList(o.disable, "--disable") : undefined;
       const checkOptions = o.check
         ? { target: o.check, entry: o.entry, ...(o.root ? { root: o.root } : {}), wait: numberBetween("--wait", o.wait, 0), ...(o.baseline ? { baseline: o.baseline } : {}), ...(o.updateBaseline ? { updateBaseline: true } : {}) }
@@ -820,6 +939,7 @@ export function buildProgram(): Command {
         ...(o.minScore !== undefined ? { minScore: Number(o.minScore) } : {}),
         ...(disable ? { disable } : {}),
         ...(checkOptions ? { check: checkOptions } : {}),
+        ...(ciBudget ? { budget: { ...(ciBudget.rest as PerfBudget), ...ciBudget.load } } : {}),
       });
       if (o.junit) {
         mkdirSync(dirname(o.junit), { recursive: true });
@@ -916,9 +1036,15 @@ export function buildProgram(): Command {
           out(`recorded: ${o.id} ${verdict} (helped ${c.helped}, wrong ${c.wrong})`);
           return;
         }
-        const hit = findLesson(o.id);
-        if (!hit) process.exitCode = 1;
-        out(hit ? (o.json ? JSON.stringify(hit, null, 2) : formatLesson(hit)) : `no lesson ${o.id}`);
+        const local = readLocal();
+        const hit = findLesson(o.id, local);
+        if (!hit) {
+          process.exitCode = 1;
+          const hints = suggestLessonIds(o.id, local);
+          out(`no lesson ${o.id}${hints.length ? `. Did you mean ${hints.join(", ")}?` : ""}`);
+          return;
+        }
+        out(o.json ? JSON.stringify(hit, null, 2) : formatLesson(hit));
         return;
       }
       const limit = Number(o.limit);
@@ -986,8 +1112,13 @@ export function buildProgram(): Command {
     .option("--simplify <ratio>", "optimize: keep about this share of the triangles (0-1)")
     .option("-o, --out <file>", "optimize: output file (default <name>.optimized.glb)")
     .option("--write", "optimize: save the output, as one undoable step")
+    .option("--textures <format>", "optimize: re-encode textures: webp (in headless Chromium), ktx2-etc1s or ktx2-uastc (needs toktx or basisu on PATH), keep")
+    .option("--texture-max <px>", "optimize: largest texture side; larger ones are scaled down")
+    .option("--texture-pot", "optimize: round texture sides to a power of two")
+    .option("--texture-quality <q>", "optimize: WebP/JPEG quality from 0.01 to 1 (default 0.85; 1 = lossless WebP)")
+    .option("--texture-fallback", "optimize: keep a PNG or JPEG as the core source next to WebP/KTX2")
     .option("--json", "JSON output")
-    .action(async (op: string, file: string, o: { draco?: boolean; meshopt?: boolean; simplify?: string; out?: string; write?: boolean; json?: boolean }) => {
+    .action(async (op: string, file: string, o: { draco?: boolean; meshopt?: boolean; simplify?: string; out?: string; write?: boolean; textures?: string; textureMax?: string; texturePot?: boolean; textureQuality?: string; textureFallback?: boolean; json?: boolean }) => {
       existingPath(file);
       if (op === "validate") {
         const r = await validateGltf(file);
@@ -999,7 +1130,16 @@ export function buildProgram(): Command {
       if (o.draco && o.meshopt) throw new Error("--draco and --meshopt cannot be combined");
       const simplify = o.simplify === undefined ? undefined : Number(o.simplify);
       if (simplify !== undefined && !(simplify > 0 && simplify < 1)) throw new Error(`--simplify must be a number between 0 and 1 (got "${o.simplify}")`);
-      const r = await optimizeGltf(file, { compress: o.draco ? "draco" : o.meshopt ? "meshopt" : "none", ...(simplify !== undefined ? { simplify } : {}), ...(o.out ? { out: o.out } : {}) });
+      const formats = ["keep", "webp", "ktx2-etc1s", "ktx2-uastc"] as const;
+      if (o.textures !== undefined && !(formats as readonly string[]).includes(o.textures)) throw new Error(`--textures must be one of ${formats.join(", ")} (got "${o.textures}")`);
+      const tex = {
+        ...(o.textures ? { format: o.textures as (typeof formats)[number] } : {}),
+        ...(o.textureMax !== undefined ? { maxSize: wholeNumberBetween("--texture-max", o.textureMax, 1, 16384) } : {}),
+        ...(o.texturePot ? { powerOfTwo: true } : {}),
+        ...(o.textureQuality !== undefined ? { quality: numberBetween("--texture-quality", o.textureQuality, 0.01, 1) } : {}),
+        ...(o.textureFallback ? { fallback: true } : {}),
+      };
+      const r = await optimizeGltf(file, { compress: o.draco ? "draco" : o.meshopt ? "meshopt" : "none", ...(simplify !== undefined ? { simplify } : {}), ...(o.out ? { out: o.out } : {}), ...(Object.keys(tex).length ? { textures: tex } : {}) });
       const root = projectRootOf(file);
       const id = o.write ? writeFiles(root, "gltf", `optimize ${relative(root, resolve(file))} -> ${relative(root, r.out)}`, [{ file: relative(root, r.out), data: r.data }]) : 0;
       if (o.json) out(JSON.stringify({ ...r, data: undefined, written: !!id, ...(id ? { journal: id } : {}) }, null, 2));

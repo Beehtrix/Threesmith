@@ -4,12 +4,14 @@ One real example and its output for each command, in the order of `threesmith --
 Run from the repository root, after `npm ci && npm run build`; `node dist/cli.js` is
 the same as `threesmith`.
 
-Two projects are used, so every reader can repeat each command:
+Three projects are used, so every reader can repeat each command:
 
 - `examples/agent-mistakes` — a small project full of typical mistakes. The commands
   that diagnose a project run on it, so you see real findings.
 - `examples/demo` — a small working scene. The commands that measure a running page
   run on it, so you see real numbers.
+- `examples/layout-mistakes` — a street corner whose code is fine and whose world is not
+  (`layout` runs on it; `examples/layout-mistakes-fixed` is the same scene fixed).
 
 The outputs below are real, run against three r187. Long outputs are cut to the first
 10 to 15 lines, marked with `...`. Ports (`127.0.0.1:5173`) and frame timings change
@@ -168,6 +170,53 @@ backend WebGL 2 · adapter ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subz
 compares with (or creates) a screenshot baseline, `--wait <ms>` lets the scene run
 longer first.
 
+A page that never answers ends the check instead of hanging it: an endless loop is
+reported as `[page-hung]` after 30 s, a renderer that ran out of memory as
+`[page-crashed]`, and a page that logs errors in a loop is cut off at 200 problems.
+A folder that does not exist is `path not found` (exit code 2); nothing is created.
+
+`--a11y` also checks canvas accessibility on the running page: a text alternative, a
+scene that keeps moving under `prefers-reduced-motion: reduce`, and a canvas that acts
+on presses but cannot be reached with the keyboard. These are warnings and infos; they
+never fail the check. The demo canvas has no label:
+
+```sh
+threesmith check examples/demo --root . --a11y
+```
+
+```
+Threesmith check: PASS – http://127.0.0.1:5173/examples/demo/index.html
+canvases 1 · contexts webgl2 · frames 103 · three r187
+backend WebGL 2 · adapter ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)
+accessibility: 1 canvas(es), 1 finding(s) · motion 0%
+▲ [a11y/canvas-no-fallback] canvas[0] (800x600) has no text alternative: no aria-label, aria-labelledby, title or fallback content, so a screen reader announces nothing for it.
+    fix: renderer.domElement.setAttribute("role", "img"); renderer.domElement.setAttribute("aria-label", "<what the scene shows>"); (aria-hidden="true" when it is decoration).
+screenshot: ./examples/demo/.threesmith/last.png
+```
+
+`--shaders` runs no page: it compiles every `ShaderMaterial` and `RawShaderMaterial`
+whose shaders are literal strings with the installed three's chunks, and maps each
+GLSL error to the file and line of the source. On the shader example:
+
+```sh
+threesmith check examples/shader-mistakes --shaders
+```
+
+```
+Threesmith shaders: FAIL – 1 ShaderMaterial(s) in the source, 1 compiled with three 0.187.0 (WebGL 2), 1 failed, 0 skipped
+✖ main.js:15 ShaderMaterial
+    main.js:21 vertex: 'projectionMatrix' : redefinition
+      uniform mat4 projectionMatrix;
+    main.js:29 fragment: 'version' : #version directive must occur before anything else, except for comments and white space
+      #version 300 es
+    main.js:35 fragment: 'gl_FragColor' : undeclared identifier
+      gl_FragColor = vec4( colour, 1.0 );
+...
+```
+
+Template strings with `${}`, shaders built at run time, `onBeforeCompile` and node
+materials are listed as skipped.
+
 ## capture
 
 Frames of the page, 1/fps apart on the deterministic clock, with a contact sheet —
@@ -213,6 +262,84 @@ On a page with no camera (like `examples/agent-mistakes`) there is nothing to me
 `✖ [no-scene] Nothing to measure: no camera. Run three_check or three_inspect first.`
 Worth knowing: `--expect <claim...>` judges claims on the same numbers, for example
 `"car visible >= 5%"`; `--annotate <file>` also writes the frame with numbered boxes.
+
+`--overdraw [n]` adds one additive pass that counts the surfaces on each pixel (depth
+complexity: the depth test is off), with the objects that fill the most:
+
+```sh
+threesmith look examples/demo --root . --overdraw
+```
+
+```
+...
+Overdraw 800x600: 0.648 layers per pixel on average (1.099 where something is drawn), max 2; 0% of the frame above 4 layers (>=2: 5.8%, >=4: 0%, >=8: 0%), 41% empty.
+Most pixels filled (screens, all layers; share of the frame covered; most layers on one pixel):
+  Mesh: 0.586 screens, covers 59%, max 1
+  Mesh #2: 0.062 screens, covers 6.2%, max 1
+...
+```
+
+Claims work on it too: `"overdraw avg <= 2.5"`, `"overdraw max <= 12"`,
+`"overdraw over <= 20%"`.
+
+## layout
+
+Is the world built right, not only drawn? Reads every triangle of the live scene and
+names what floats above or is sunk into what it stands on, what cuts through another
+object, which surfaces z-fight and what is far off its real size, each with the move
+that fixes it; the claims of a spec file pass or fail. `examples/layout-mistakes` is a
+street corner that renders without an error and scores 100/100 in the review:
+
+```sh
+threesmith layout examples/layout-mistakes --spec examples/layout-mistakes/layout.json
+```
+
+```
+Threesmith layout: FAIL – http://127.0.0.1:5173/examples/layout-mistakes/index.html
+10 object(s), scene 56.83 across, tolerance 0.057; 640 triangles read; ground: Ground
+▲ [sunk] Car is sunk 0.75 into Road (50% of its height of 1.5).
+    fix: its origin is at its centre (BoxGeometry, SphereGeometry and most primitives are centred): raise it by half its height, Car.position.y += 0.75, or move the geometry up once with geometry.translate(0, 0.75, 0)
+▲ [floating] Crate floats 0.3 above Table: none of its 4 lowest points touches it.
+    fix: lower Crate by 0.3 (world y; Crate.position.y -= 0.3 when its parent is not scaled)
+▲ [intersecting] Lamp post and Bench cut through each other deeply: their surfaces cross 32+ time(s) around (-5.97, 0.45, 2.08), overlap 0.5 x 0.95 x 0.3.
+    fix: move Lamp post by +0.3 along z (or Bench by -0.3) to clear their boxes
+▲ [z-fighting] Road and Ground lie in one plane (y = 0) over about 240 square units: the depth buffer cannot tell them apart and they flicker.
+    fix: move Road 0.03 off the plane (along its normal [0, 1, 0]), or set polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 on its material
+▲ [scale] Tree is 0.09 units at its largest; a tree is 4-60 m: about 44x too small.
+    fix: Tree.scale.multiplyScalar(44) (or fix the units where the model is exported)
+▲ [black] Robot renders black (luma 1/255) although its material colour is light (0.723) and the frame is not dark: it is metal (metalness 1) with no environment map to reflect, so it shows black.
+    fix: give the scene an environment (scene.environment = pmrem.fromScene(new RoomEnvironment()).texture) or lower Robot's metalness
+Claims: 4/10 hold
+  ✗ Car on Road (0.75 into Road)
+      fix: raise Car by 0.75
+  ✗ Crate on Table (0.3 above Table)
+      fix: lower Crate by 0.3
+  ✓ Lamp post near Bench within 2 (boxes touch or overlap)
+  ✗ Lamp post not intersecting Bench (surfaces cross, overlap 0.3 along z)
+      fix: move Lamp post by +0.36 along z to clear Bench
+  ✗ Robot faces camera (165° off, measured on its +Z)
+      fix: Robot.lookAt(camera.position), or turn it to rotation.y ≈ -0.266 rad in world space (a model made facing -Z needs + Math.PI)
+  ✗ Robot lit (luma 1/255)
+      fix: light Robot: a light that reaches it, scene.environment, or check its normals and metalness
+  ✗ Tree height 4..30 (height 0.09)
+      fix: Tree.scale.multiplyScalar(44.4) for height 4
+  ✓ Car real size (4.2 at its largest; a car is 3.4-5.3 m)
+  ✓ Bench left of Car (x -6 vs 0 across the view)
+  ✓ count Wheel == 4 (4 match)
+Objects (size w x h x d; bottom; resting on):
+  Ground: 40 x 0 x 40; y 0; ground
+  Road: 6 x 0 x 40; y 0; on Ground
+  Car: 4.2 x 1.5 x 1.9; y -0.75; 0.75 into Road
+  ...
+```
+
+Exit code 1: six claims of the spec failed. On `examples/layout-mistakes-fixed` the same
+spec gives `Threesmith layout: OK`, no findings and 10/10 claims.
+Worth knowing: `--expect <claim...>` adds claims (`"Crate on Table"`, `"Lamp left of
+Bench"`, `"Robot faces camera"`, `"Car upright"`, `"Car real size"`, `"Tree height 4..12"`,
+`"count Tree* >= 3"`, and `look`'s `"car visible >= 5%"`); `--allow <glob...>` leaves
+objects alone that float on purpose; `--checks floating,sunk` picks the automatic checks;
+`--strict` exits 1 on any finding. The guide: [layout.md](layout.md).
 
 ## inspect
 
@@ -280,7 +407,10 @@ screenshot: examples/demo/.threesmith/play.png
 
 Worth knowing: `--expect <claim...>` judges claims, for example
 `"$('player').position.y > 1 @ end"`; `--save` keeps a passing run as a scenario
-for `threesmith scenario`.
+for `threesmith scenario`. A page that raycasts also gets the raycast timing: how many
+casts ran, what they cost, the frame that spent the most on them, and the costliest
+objects with their triangle count and whether the geometry has a three-mesh-bvh bounds
+tree. The demo never casts, so nothing is printed.
 
 ## scenario
 
@@ -325,8 +455,45 @@ cost per object (2 drawn, the most triangles first):
 ...
 ```
 
-Worth knowing: `--budget <list>` sets limits, for example `frameMs=40,textureMb=128`;
-the first run becomes the baseline for the next.
+Worth knowing: `--budget <list>` sets limits, for example `frameMs=40,textures=64`;
+the first run becomes the baseline for the next. A key it does not know stops with
+exit code 2 and the list of valid keys.
+
+`--load` also measures the load of the page: the first frame with something on it,
+time waiting on shader compiles, long tasks, and bytes and requests per asset type.
+The budget keys `firstFrameMs`, `longTaskMs`, `blockingMs`, `shaderMs`, `loadKb`,
+`scriptKb`, `modelKb`, `textureKb` and `requests` turn it on:
+
+```sh
+threesmith perf examples/demo --root . --seconds 2 --load
+```
+
+```
+...
+load: first frame with something on it at 259 ms (first draw call 115 ms) · DOMContentLoaded 95 ms · load event 96 ms
+  shaders: 2 program(s), 16 ms waited on the compiler
+  long tasks: 1, longest 168 ms, 118 ms over 50 ms in total; worst: 168 ms @96ms
+  bytes: 2085.5 KB in 5 request(s): script 2085.1 KB (3), document 0.4 KB (1), other 0 KB (1)
+  largest: /node_modules/three/build/three.core.js 1440.2 KB, /node_modules/three/build/three.module.js 643.5 KB, /examples/demo/main.js 1.4 KB, /examples/demo/index.html 0.4 KB, /favicon.ico 0 KB
+```
+
+`--trace` measures nothing over time; it lists the draw calls of one frame, with the
+state changed before each one and hints on what to merge or instance
+(`--trace-offset` and `--trace-limit` page through a long list):
+
+```sh
+threesmith perf examples/demo --root . --trace
+```
+
+```
+Threesmith draw trace: OK – http://127.0.0.1:5173/examples/demo/index.html
+one animation frame: 3 draw(s), 26 triangles, 2 program(s), 3 material(s), 2 geometries, 2 target(s); program changed 1x, 13 state change(s), 0 redundant, 14 uniform upload(s), 0 buffer/texture upload(s)
+▲ [shadow] 1 of the 3 draws are shadow map passes into 1 map(s): castShadow only on what needs it, and shadowMap.autoUpdate = false for a scene that stands still.
+#  [target] object · material · program · geometry · state set before the draw
+1 [rt1 512x512 shadow] Mesh · MeshDepthMaterial · prog 0 MeshDepthMaterial · 12 tris · +cull +program +scissor +target +vao +viewport
+2 [screen] Mesh · MeshStandardMaterial · prog 1 MeshStandardMaterial · 12 tris · +cull +program +scissor +target +vao +viewport · 7 uniforms
+3 [screen] Mesh · MeshStandardMaterial · prog 1 MeshStandardMaterial · 2 tris · +vao · 7 uniforms
+```
 
 ## device
 
@@ -408,7 +575,12 @@ Threesmith build: FAIL – ./examples/agent-mistakes (unknown)
 ```
 
 Worth knowing: `--script <name>` picks another package.json script;
-`--no-check` skips the headless check of the built page.
+`--no-check` skips the headless check of the built page. On a project that builds,
+the report also says what three costs to import: source bytes per `three/addons/...`
+import, an `import * as THREE` whose namespace escapes (so the bundler keeps all of
+three), `three` next to `three/webgpu`, and a second installed copy of three, each with
+file:line and the fix. With a source map, the bundled bytes of three are split into
+core, addons and the WebGPU build.
 
 ## model
 
@@ -466,6 +638,27 @@ lllGDDDDDDDDDDDDDDDDFkkkk
 ...
 ```
 
+### model render
+
+A turntable picture of a `.glb`/`.gltf`, drawn by the project's own three.js: views
+around the model on one contact sheet, with fixed lighting. Needs Chromium and three
+installed next to the model (or `--three node_modules/three`).
+
+```sh
+threesmith model render /tmp/car.glb --three node_modules/three
+```
+
+```
+Threesmith model render: OK – car.glb with three 0.187.0
+8 view(s) on a 1030x514 sheet (256 px each, 168 kB), left to right, top to bottom, 4 per row:
+  1 0° front · 2 45° front-left · 3 90° left side · 4 135° back-left · 5 180° back · 6 225° back-right · 7 270° right side · 8 315° front-right
+model 2.225 x 1.46 x 4.431 (x y z) · 14302 triangles · 116 draw calls
+picture: /tmp/.threesmith/renders/car.png
+```
+
+Options: `--views <n>` (1 to 16), `--size <px>` per view (64 to 512), `--elevation <deg>`,
+`-o <file>.png` (written through the journal), `--json`.
+
 ### model inspect
 
 What is in a `.glb`/`.gltf` and which three.js loaders and decoders it needs.
@@ -490,6 +683,10 @@ nodes:
     Trunk
 ...
 ```
+
+Worth knowing: `--json` prints the same as JSON, without the vertex and index arrays
+and with long lists cut at `--limit` (default 100; `truncated` gives the totals);
+`--raw` adds every position, normal and index.
 
 ### model needs
 
@@ -744,8 +941,10 @@ Checked against three r187. 2 three.js files · 3 errors · 8 warnings · 3 note
 ```
 
 Worth knowing: `--check <target>` also runs the headless check on a folder or URL;
-`--min-score <n>` fails below that score. The GitHub Action posts this receipt on
-pull requests.
+`--min-score <n>` fails below that score; `--budget <list>` measures the `--check`
+page and fails over a limit (`--budget firstFrameMs=3000,calls=200`), with a Budget
+section in the receipt. The GitHub Action posts this receipt on pull requests (input
+`budget` for the limits).
 
 ## doctor
 
@@ -899,7 +1098,19 @@ info [UNUSED_OBJECT] This object may be unused. at /meshes/1/primitives/0/attrib
 ```
 
 Worth knowing: `gltf optimize` takes `--draco`, `--meshopt` and `--simplify <ratio>`,
-and writes `<name>.optimized.glb` unless `-o` says otherwise.
+and writes `<name>.optimized.glb` unless `-o` says otherwise; `--write` saves it as one
+undoable step.
+
+Textures: `--textures webp|ktx2-etc1s|ktx2-uastc` re-encodes them, `--texture-max <px>`
+scales larger ones down, `--texture-pot` rounds sides to a power of two,
+`--texture-quality <q>` sets the WebP/JPEG quality and `--texture-fallback` keeps the
+original image next to the new one. WebP is encoded in headless Chromium; KTX2 needs
+`toktx` or `basisu` on the PATH, and the run says so when it skips it. Every run lists
+the file bytes and estimated GPU memory per texture, before and after:
+
+```sh
+threesmith gltf optimize model.glb --textures webp --texture-max 1024
+```
 
 ## rules
 
@@ -922,7 +1133,7 @@ pcf-soft-shadow (api, info): PCFSoftShadowMap is deprecated
 ```
 
 Worth knowing: `--category <name>` lists only one category; with no query it lists
-all 105 rules.
+all 127 rules.
 
 ## undo
 

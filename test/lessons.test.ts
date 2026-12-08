@@ -7,7 +7,7 @@ import { formatLesson, formatLessonList } from "../src/lessons/format.js";
 import { lessonHintsForMessages, lessonHintsForRules, MAX_HINTS } from "../src/lessons/hints.js";
 import { bundledLessons, lessonsFile, parseLessons } from "../src/lessons/library.js";
 import { addLocalLesson, errorTemplate, LessonError, listLocal, localFile, readLocal, recordLessonFeedback, removeLocalLesson } from "../src/lessons/local.js";
-import { findLesson, lessonsForError, lessonsForRule, QUIET_AFTER_WRONG, searchLessons } from "../src/lessons/search.js";
+import { findLesson, lessonsForError, lessonsForRule, QUIET_AFTER_WRONG, searchLessons, suggestLessonIds } from "../src/lessons/search.js";
 import { LESSON_TOPICS } from "../src/lessons/types.js";
 import { RULES } from "../src/review/rules.js";
 
@@ -152,6 +152,17 @@ describe("rules and ids", () => {
   it("find a lesson by id", () => {
     expect(findLesson("color/srgb-color-textures")?.lesson.topic).toBe("color");
     expect(findLesson("color/nope")).toBeUndefined();
+  });
+
+  it("suggests close lesson ids for typos, missing topic prefixes, and local lessons", () => {
+    expect(suggestLessonIds("rendering/opacity-needs-transparen")).toEqual(["rendering/opacity-needs-transparent"]);
+    expect(suggestLessonIds("opacity-needs-transparent")).toEqual(["rendering/opacity-needs-transparent"]);
+    expect(suggestLessonIds("zzz")).toEqual([]);
+    const local = addLocalLesson({ title: "Reset mixer clock on retry", fix: "Call mixer.setTime(0) before restarting." });
+    const data = readLocal();
+    const slug = local.lesson.id.split("/")[1]!;
+    expect(suggestLessonIds(slug, data)).toContain(local.lesson.id);
+    expect(suggestLessonIds(local.lesson.id.slice(0, -1), data)).toContain(local.lesson.id);
   });
 });
 

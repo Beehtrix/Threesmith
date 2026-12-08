@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { assertPageFolder } from "../check/page.js";
 import { join } from "node:path";
 import { settle } from "../check/clock.js";
 import { diff } from "../check/diff.js";
@@ -335,6 +336,7 @@ export function compareCaptures(base: Capture, target: Capture, ann: Annotator, 
 
 export async function compare(opts: CompareOptions): Promise<CompareResult> {
   const folder = /^https?:\/\//.test(opts.target) ? process.cwd() : opts.target;
+  assertPageFolder(opts.target);
   const baseRelease = await obtainRelease(opts.base ?? "installed", folder);
   const targetRelease = await obtainRelease(opts.with, folder);
   const stateDir = opts.stateDir ?? join(folder, ".threesmith");

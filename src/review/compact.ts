@@ -1,4 +1,4 @@
-import type { ReviewResult } from "./review.js";
+import { reviewNotes, type ReviewResult } from "./review.js";
 import type { Finding } from "./types.js";
 
 /** One finding per line, the way agents read best: `file:line severity [rule] message Fix: ...`. */
@@ -23,6 +23,7 @@ export function formatCompact(r: ReviewResult, opts: CompactOptions = {}): strin
   const out = [
     `review ${r.score}/100 (${r.grade}), ${v}: ${r.threeFiles} three.js file(s), ${r.counts.error} error(s), ${r.counts.warn} warning(s), ${r.counts.info} note(s)`,
     r.categories.map((c) => `${c.category} ${c.score}`).join(" · "),
+    ...reviewNotes(r),
   ];
   if (opts.headerOnly) return out.join("\n");
   const list = r.findings.filter((f) => (!opts.noInfos || f.severity !== "info") && (!opts.focus?.length || opts.focus.includes(f.file)));

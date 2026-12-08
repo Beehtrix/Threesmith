@@ -8,6 +8,7 @@ import { RUN_INIT } from "./runtime.js";
 import { settle } from "./clock.js";
 import { runStep, stepLabel, waitFrames, type PlayStep } from "./steps.js";
 import { formatIssues, safeName } from "./util.js";
+import { RAYCAST_INIT, formatRaycast, readRaycast, sweepRaycast, type RaycastReport } from "./raycast.js";
 
 /**
  * Plays a page like a test would: opens it headless, runs steps (input, frames, code, waits for a condition),
@@ -115,6 +116,8 @@ export interface PlayResult {
     triangles?: number;
   };
   screenshot?: string;
+  /** Raycast cost while the steps ran: casts, time, the costliest objects and whether they have a BVH. Absent when nothing was cast. */
+  raycasts?: RaycastReport;
 }
 
 const PREFIX = /^\s*(end|any|always)\s*:\s*([\s\S]+)$/;
@@ -284,7 +287,7 @@ export async function play(opts: PlayOptions): Promise<PlayResult> {
     return { ...p, ...(subject ? { subject } : {}), text: typeof c === "string" ? c.trim() : claimText(p) };
   });
   const watch = [...new Set(opts.watch ?? [])];
-  const o = await openRunPage(opts);
+  const o = await openRunPage({ ...opts, extraInit: [...(opts.extraInit ?? []), RAYCAST_INIT] });
   const result: PlayResult = { ok: false, url: o.url, steps: [], watch: [], claims: [], issues: o.issues, stats: { ms: 0, frames: 0, threeRevision: null, scene: false } };
   try {
     if (!o.loaded) return finish(result, claims);
@@ -294,6 +297,7 @@ export async function play(opts: PlayOptions): Promise<PlayResult> {
       (globalThis as unknown as { __tsPlayCfg: SamplerConfig }).__tsPlayCfg = c;
     }, cfg);
     await o.page.evaluate(SAMPLER);
+    await sweepRaycast(o.page);
     const clock = async (n: number) => (await o.page.evaluate(`window.__tsPlay.begin(${n})`)) as { t: number; frame: number };
     result.steps = await runSteps(o, opts.steps ?? [], { clock, after: async (n) => void (await o.page.evaluate(`window.__tsPlay.tick(${n})`)) });
     const end = (await o.page.evaluate(`(() => { const p = window.__tsPlay; window.__tsRun.tick = null; p.cur = 0; p.tick(undefined, true);
@@ -330,6 +334,8 @@ export async function play(opts: PlayOptions): Promise<PlayResult> {
       return w;
     });
     result.claims = claims.map((c, i) => judge(c, end.state.claims[i]!, result.steps));
+    const raycasts = await readRaycast(o.page);
+    if (raycasts) result.raycasts = raycasts;
     if (opts.screenshot !== false) {
       const shot = await o.page.screenshot({ type: "png" });
       mkdirSync(o.stateDir, { recursive: true });
@@ -409,6 +415,7 @@ export function formatPlay(r: PlayResult): string {
   }
   if (r.watch.length) out.push("watch:", ...r.watch.map((w) => `  ${seriesLine(w)}`));
   out.push(...formatClaims(r.claims));
+  if (r.raycasts) out.push(...formatRaycast(r.raycasts));
   out.push(...formatIssues(r.issues.filter((i) => i.kind !== "step-failed")));
   if (r.screenshot) out.push(`screenshot: ${r.screenshot}`);
   return out.join("\n");

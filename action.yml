@@ -35,6 +35,9 @@ inputs:
   impact:
     description: "Also say what the change touches and which checks prove it, against this git ref (for example origin/main; check out with fetch-depth: 0)."
     default: ""
+  budget:
+    description: "Budgets for the check page, for example firstFrameMs=3000,calls=200,loadKb=4000. Over a budget fails the run. Needs check."
+    default: ""
   comment:
     description: "Post the receipt as a comment on the pull request (needs permissions: pull-requests: write)."
     default: "false"
@@ -51,7 +54,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 24
     - name: Install Chromium for the browser check
@@ -78,6 +81,7 @@ runs:
         WAIT: ${{ inputs.wait }}
         COMPARE: ${{ inputs.compare }}
         IMPACT: ${{ inputs.impact }}
+        BUDGET: ${{ inputs.budget }}
       run: |
         flags=(--fail-on "$FAIL_ON")
         if [ -n "$MIN_SCORE" ]; then flags+=(--min-score "$MIN_SCORE"); fi
@@ -86,6 +90,7 @@ runs:
         if [ -n "$BASELINE" ]; then flags+=(--baseline "$BASELINE"); fi
         if [ -n "$COMPARE" ]; then flags+=(--compare "$COMPARE"); fi
         if [ -n "$IMPACT" ]; then flags+=(--impact "$IMPACT"); fi
+        if [ -n "$BUDGET" ]; then flags+=(--budget "$BUDGET"); fi
         receipt="$RUNNER_TEMP/threesmith-receipt.md"
         set +e
         $THREESMITH ci "$PROJECT" "${flags[@]}" --out "$receipt" --summary "$GITHUB_STEP_SUMMARY"

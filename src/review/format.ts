@@ -1,4 +1,4 @@
-import type { ReviewResult } from "./review.js";
+import { reviewNotes, type ReviewResult } from "./review.js";
 
 const ICON = { error: "✖", warn: "▲", info: "·" } as const;
 
@@ -9,6 +9,7 @@ export function formatText(r: ReviewResult, opts: { limit?: number } = {}): stri
   out.push(`Threesmith review: ${r.score}/100 (${r.grade}) – ${v}`);
   out.push(`${r.threeFiles} three.js files, ${r.counts.error} errors, ${r.counts.warn} warnings, ${r.counts.info} notes`);
   out.push(r.categories.map((c) => `${c.category} ${c.score}`).join(" · "));
+  out.push(...reviewNotes(r));
   const shown = r.findings.slice(0, opts.limit ?? 50);
   for (const f of shown) {
     out.push("", `${ICON[f.severity]} ${f.file}:${f.line}  [${f.rule}]`, `  ${f.message}`, `  fix: ${f.fix}`);

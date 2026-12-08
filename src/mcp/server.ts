@@ -1,20 +1,23 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { breathe, withSignal } from "../abort.js";
+import { levenshtein } from "../api/lookup.js";
 import { formatSearch, lookup, search } from "../api/lookup.js";
 import { check, formatCheck, parseSteps } from "../check/check.js";
 import { formatScene } from "../check/inspect.js";
 import { explain, formatExplanations } from "../explain/explain.js";
 import { indexFor } from "../core.js";
 import { fix, formatFix } from "../review/fix.js";
-import { review } from "../review/review.js";
+import { review, reviewAsync } from "../review/review.js";
 import { formatCompact, formatFinding } from "../review/compact.js";
 import { formatDelta, reviewDelta } from "../review/delta.js";
 import { RULES } from "../review/rules.js";
 import { formatMigrateWrite, migrateWrite } from "../migrate/write.js";
 import { formatMigrate } from "../migrate/format.js";
+import { formatRender, renderModel, RENDER_LIMITS } from "../model/render.js";
 import { applyFeedback, formatLearned, recordFeedback } from "../learn/feedback.js";
 import { formatTriage, triage } from "../doctor/triage.js";
 import { formatProjectMap, projectRootOf, scanProject } from "../scan/scan.js";
@@ -26,9 +29,9 @@ import { formatJournal, formatUndo, readJournal, undoJournal, writeFiles } from 
 import { checkTypes, formatTypes } from "../types/types.js";
 import { formatErrors, listSessions, pageOp, startSession, stopSession, type PageOp } from "../session/session.js";
 import { LESSON_TOPICS } from "../lessons/types.js";
-import { findLesson, lessonsForError, lessonsForRule, searchLessons, type LessonHit } from "../lessons/search.js";
+import { findLesson, lessonsForError, lessonsForRule, searchLessons, suggestLessonIds, type LessonHit } from "../lessons/search.js";
 import { formatLesson, formatLessonList } from "../lessons/format.js";
-import { addLocalLesson, recordLessonFeedback, type LessonInput } from "../lessons/local.js";
+import { addLocalLesson, readLocal, recordLessonFeedback, type LessonInput } from "../lessons/local.js";
 import { lessonHintsForMessages, lessonHintsForRules } from "../lessons/hints.js";
 import type { PageOptions } from "../check/page.js";
 import { parsePlaySteps } from "../check/steps.js";
@@ -50,6 +53,7 @@ import {
   checkModelSetup,
   formatIdentify,
   formatKinds,
+  kindNames,
   formatLint,
   formatModelInfo,
   formatModelNeeds,
@@ -73,14 +77,18 @@ import { fileAnimations, formatFileAnimations, formatMixers, formatSweep, mixers
 import { clearTweaks, formatSave, formatSet, formatTweaks, planSave, projectOf, tuneReset, tuneSet, tweaksOf } from "../tune/tune.js";
 import { formatOutline, live, outline } from "../tsl/tsl.js";
 import { formatLook, look } from "../check/look.js";
+import { AUTO_CHECKS, CLAIM_SHAPES, formatLayout, layout, LayoutSpecError, parseLayoutSpec, type LayoutRule, type LayoutSpec } from "../check/layout.js";
 import { formatImpact, impact } from "../impact/impact.js";
 import { applyDream, apiHintFor, dream, formatApply, formatDream, markDreamed } from "../dream/dream.js";
 import { recordApiMiss, recordUnexplained } from "../dream/signals.js";
 import { renderInstructions, type Tier } from "./instructions.js";
-import { CheckOutput, DoctorOutput, ReviewOutput, checkData, doctorData, reviewData } from "./structured.js";
+import { CheckOutput, DoctorOutput, LayoutOutput, ReviewOutput, checkData, doctorData, layoutData, reviewData } from "./structured.js";
 import { ALL_TOOLS, WRITE_ONLY_TOOLS, enabledTools, readOnlyRefusal } from "./toolsets.js";
 import { LEAN_NOTE, catalogue, checkArgs, findTool, help, unknownTool, type LeanTool } from "./lean.js";
 import { doctorPrompt, fillSkill, loadSkills } from "./prompts.js";
+import { compileShaders, formatShaders, shaderData } from "../check/shaders.js";
+import { splitBudget } from "../check/load.js";
+import { formatTrace, trace } from "../check/trace.js";
 
 export type { Tier } from "./instructions.js";
 
@@ -128,6 +136,32 @@ async function guard<T>(fn: () => T | Promise<T>): Promise<T | ReturnType<typeof
   }
 }
 
+/** The input of a tool as a strict object: an unknown argument fails with the nearest valid name and the whole list. */
+export function strictInput(tool: string, shape: Record<string, z.ZodType>): z.ZodType {
+  const names = Object.keys(shape);
+  return z.strictObject(shape, {
+    error: (issue) => {
+      if (issue.code !== "unrecognized_keys") return undefined;
+      const said = (issue as { keys?: string[] }).keys ?? [];
+      const parts = said.map((key) => {
+        const lower = key.toLowerCase().replace(/[-\s]/g, "_");
+        const near = names
+          .map((n) => ({ n, d: n.toLowerCase() === lower ? 0 : levenshtein(lower, n.toLowerCase(), 3) }))
+          .filter((x) => x.d <= Math.max(1, Math.min(3, Math.floor(x.n.length / 2))))
+          .sort((x, y) => x.d - y.d)[0];
+        return `unknown argument "${key.slice(0, 60)}"${near ? ` (did you mean "${near.n}"?)` : ""}`;
+      });
+      return `${tool}: ${parts.join("; ")}. Arguments of ${tool}: ${names.join(", ") || "none"}.`;
+    },
+  });
+}
+
+/** Draws three_perf's trace lists when trace_limit is not given, per tier (the schema text says the same). */
+export const TRACE_LIMIT: Record<Tier, number> = { cheap: 25, premium: 60 };
+
+/** Characters of spec JSON per answer of three_model_spec. */
+const SPEC_PAGE = 40_000;
+
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITES = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 
@@ -152,19 +186,26 @@ export function createServer(options: ServerOptions = {}): McpServer {
     const run = async (args: Record<string, unknown>, extra: unknown) => {
       const why = options.readOnly ? readOnlyRefusal(name, args ?? {}) : undefined;
       if (why) return failure(why);
-      return cb(args, extra);
+      // A turn for the event loop first (a ping or a cancellation that is waiting gets through), then the tool runs
+      // with the request's signal: the page runners close their browser and the long loops stop when it aborts.
+      const signal = (extra as { signal?: AbortSignal } | undefined)?.signal;
+      await new Promise<void>((r) => setImmediate(r));
+      if (signal?.aborted) return failure("cancelled by the client");
+      return withSignal(signal, () => cb(args, extra));
     };
+    const c = config as { title?: string; description?: string; inputSchema?: Record<string, z.ZodType> };
     if (options.lean) {
-      const c = config as { title?: string; description?: string; inputSchema?: Record<string, z.ZodType> };
       leanTools.set(name, { name, title: c.title ?? name, description: c.description ?? "", shape: c.inputSchema ?? {}, run: run as never });
       return undefined;
     }
-    return register(name, config, run as never);
+    // Strict: an argument the tool does not have is an error that names the nearest one, never silently dropped.
+    const strict = { ...(config as object), inputSchema: strictInput(name, c.inputSchema ?? {}) };
+    return register(name, strict as never, run as never);
   }) as typeof server.registerTool;
 
-  const pathParam = z.string().optional().describe("Project folder, or a file or folder in it (relative to the server's folder; default: the project).");
-  const threeParam = z.string().optional().describe("Path to a three package folder, when it is not in node_modules above the project.");
-  const seedParam = z.number().int().min(0).max(2 ** 31).optional().describe("deterministic clock: seed for Math.random; the clock is paused and moves one fixed frame at a time, so every run gives the same frames and pixels");
+  const pathParam = z.string().optional().describe("Project folder, or a file or folder in it (default: the project).");
+  const threeParam = z.string().optional().describe("three package folder, when not in node_modules.");
+  const seedParam = z.number().int().min(0).max(2 ** 31).optional().describe("deterministic clock: seed for Math.random; time moves one fixed frame at a time, so runs repeat exactly");
   const dtParam = z.number().min(1).max(1000).optional().describe("deterministic clock: ms per frame (default 16.67); waits become frames");
   const clockOpts = (a: { seed?: number | undefined; fixed_dt?: number | undefined }) => ({ ...(a.seed !== undefined ? { seed: a.seed } : {}), ...(a.fixed_dt !== undefined ? { fixedDt: a.fixed_dt } : {}) });
   const detailParam = z.enum(["brief", "full"]).optional().describe(`brief (capped, short) or full (everything); default ${profile.detail}`);
@@ -254,14 +295,14 @@ export function createServer(options: ServerOptions = {}): McpServer {
       annotations: WRITES,
     },
     async ({ path, target: older, code, file, files, only_new, limit, disable, three, detail }) =>
-      guard(() => {
+      guard(async () => {
         if (code !== undefined && !file) return failure("Pass `file` (the path the code belongs to) together with `code`.");
         const target = where(path ?? older);
         const isDir = statSync(target).isDirectory();
         const root = isDir ? target : projectRootOf(target);
         const rel = (p: string) => relative(root, resolve(root, p)).split(sep).join("/");
         const focus = [...(files ?? []).map(rel), ...(file ? [rel(file)] : []), ...(!isDir ? [rel(target)] : [])];
-        const raw = review({ path: root, ...(three ? { three } : {}), ...(disable ? { disable } : {}), ...(code !== undefined && file ? { overrides: { [rel(file)]: code } } : {}) });
+        const raw = await reviewAsync({ path: root, ...(three ? { three } : {}), ...(disable ? { disable } : {}), ...(code !== undefined && file ? { overrides: { [rel(file)]: code } } : {}) }, breathe);
         const { review: r, learned } = applyFeedback(raw);
         const full = (detail ?? profile.detail) === "full";
         const cap = limit ?? profile.findings;
@@ -583,7 +624,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "Validate or optimise a glTF model",
       description:
-        "op validate: the Khronos glTF-Validator report of a .glb/.gltf (errors, warnings, the JSON pointer of each). op optimize: gltf-transform dedup, prune and weld, with optional Draco or meshopt compression and meshoptimizer simplification; reports the measured size and triangles before and after and validates the output. A dry run unless write: true, which saves the new file (default <name>.optimized.glb; the input stays) as one undoable step. gltf-validator and @gltf-transform/* (with draco3dgltf, meshoptimizer) are optional packages: when one is missing the answer says what to install.",
+        "op validate: the Khronos glTF-Validator report of a .glb/.gltf (errors, warnings, the JSON pointer of each). op optimize: gltf-transform dedup, prune and weld, with optional Draco or meshopt compression and meshoptimizer simplification; reports the measured size and triangles before and after and validates the output. Textures: `texture_max` and `texture_pot` resize, `textures: webp` re-encodes in headless Chromium (no image library), `ktx2-etc1s`/`ktx2-uastc` with a toktx or basisu binary on PATH (reported as skipped without one), EXT_texture_webp / KHR_texture_basisu written (`texture_fallback` keeps a PNG/JPEG source); per texture the file bytes and estimated GPU memory before and after. A dry run unless write: true, which saves the new file (default <name>.optimized.glb; the input stays) as one undoable step. gltf-validator and @gltf-transform/* (with draco3dgltf, meshoptimizer) are optional packages: when one is missing the answer says what to install.",
       inputSchema: {
         op: z.enum(["validate", "optimize"]),
         file: z.string().describe(".glb or .gltf, relative to path"),
@@ -592,10 +633,15 @@ export function createServer(options: ServerOptions = {}): McpServer {
         out: z.string().optional().describe("optimize: output file, relative to path (default <name>.optimized.glb)"),
         write: z.boolean().optional().describe("optimize: save the output; default false only reports"),
         path: pathParam,
+        textures: z.enum(["keep", "webp", "ktx2-etc1s", "ktx2-uastc"]).optional().describe("optimize: re-encode the textures (default keep). webp needs Chromium (playwright-core); ktx2 needs toktx or basisu on PATH"),
+        texture_max: z.number().int().min(1).max(16384).optional().describe("optimize: largest texture side in pixels; larger ones are scaled down"),
+        texture_pot: z.boolean().optional().describe("optimize: round texture sides to a power of two"),
+        texture_quality: z.number().min(0.01).max(1).optional().describe("optimize: WebP/JPEG quality (default 0.85; 1 = lossless WebP)"),
+        texture_fallback: z.boolean().optional().describe("optimize: keep a PNG or JPEG as the core source next to WebP/KTX2, for loaders without the extension (larger file)"),
       },
       annotations: WRITES,
     },
-    async ({ op, file, compress, simplify, out, write, path }) =>
+    async ({ op, file, compress, simplify, out, write, path, textures, texture_max, texture_pot, texture_quality, texture_fallback }) =>
       guard(async () => {
         const base = where(path);
         const root = projectRootOf(base);
@@ -604,7 +650,8 @@ export function createServer(options: ServerOptions = {}): McpServer {
           const r = await validateGltf(full);
           return text(formatValidation({ ...r, file: relative(root, full) || file }, { limit: tier === "cheap" ? 15 : 60 }), r.errors > 0);
         }
-        const r = await optimizeGltf(full, { ...(compress ? { compress } : {}), ...(simplify !== undefined ? { simplify } : {}), ...(out ? { out: resolve(root, out) } : {}) });
+        const tex = { ...(textures ? { format: textures } : {}), ...(texture_max ? { maxSize: texture_max } : {}), ...(texture_pot ? { powerOfTwo: true } : {}), ...(texture_quality !== undefined ? { quality: texture_quality } : {}), ...(texture_fallback ? { fallback: true } : {}) };
+        const r = await optimizeGltf(full, { ...(compress ? { compress } : {}), ...(simplify !== undefined ? { simplify } : {}), ...(out ? { out: resolve(root, out) } : {}), ...(Object.keys(tex).length ? { textures: tex } : {}) });
         if (!write) return text(formatOptimize(r, { root }));
         const id = writeFiles(root, "three_gltf", `optimize ${relative(root, full)} -> ${relative(root, r.out)}`, [{ file: relative(root, r.out), data: r.data }]);
         return text(formatOptimize(r, { root, written: true, journal: id }));
@@ -631,7 +678,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "Run a three.js page headless",
       description:
-        "Open the page in headless Chromium (software WebGL 2) and report what a user would see go wrong: console and page errors (each with its likely cause and fix; shader errors point at your file and line), failed requests, no canvas or WebGL context, lost context, blank frames, the three revision, and a screenshot. `baseline` compares with an approved screenshot (created on first run) and reports the changed share with a diff image. `steps` interact first. When the frame is blank it also inspects the scene. Run it before you call a change done.",
+        "Open the page in headless Chromium (software WebGL 2) and report what a user would see go wrong: console and page errors (each with its likely cause and fix; shader errors point at your file and line), failed requests, no canvas or WebGL context, lost context, blank frames, the three revision, and a screenshot. `baseline` compares with an approved screenshot (created on first run) and reports the changed share with a diff image. `steps` interact first. When the frame is blank it also inspects the scene. Run it before you call a change done. `shaders: true` runs no page: it compiles every ShaderMaterial and RawShaderMaterial string found in the source (target: the project folder or one file) with the installed three's prefix and chunks, and maps each compile or link error to your file:line.",
       inputSchema: {
         target: targetParam,
         entry: z.string().optional().describe("HTML file in the folder (default index.html)"),
@@ -649,12 +696,19 @@ export function createServer(options: ServerOptions = {}): McpServer {
         screenshot: z.boolean().optional().describe("return the screenshot image (default true)"),
         seed: seedParam,
         fixed_dt: dtParam,
+        a11y: z.boolean().optional().describe("Also check canvas accessibility: text alternative, motion under prefers-reduced-motion, keyboard reach. Never fails the check."),
+        shaders: z.boolean().optional().describe("compile the ShaderMaterial strings in the source instead of opening the page (target: project folder or a source file)"),
       },
       outputSchema: CheckOutput,
       annotations: { ...WRITES, openWorldHint: true },
     },
     async (a) =>
       guard(async () => {
+        if (a.shaders) {
+          if (/^https?:/.test(a.target)) return failure("shaders: true reads the source files: pass the project folder (or a file) as target, not a URL.");
+          const sr = await compileShaders({ path: where(a.target) });
+          return result(formatShaders(sr, { limit: tier === "cheap" ? 12 : 40 }), shaderData(sr, profile.findings));
+        }
         const r = await check({
           target: /^https?:/.test(a.target) ? a.target : where(a.target),
           ...(a.entry ? { entry: a.entry } : {}),
@@ -669,6 +723,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
           ...(a.inspect ? { inspect: true } : {}),
           ...(a.steps ? { steps: parseSteps(JSON.stringify(a.steps)) } : {}),
           ...(a.ignore ? { ignore: a.ignore } : {}),
+          ...(a.a11y ? { a11y: true } : {}),
           ...clockOpts(a),
         });
         const extra: Content[] = [];
@@ -850,6 +905,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
         size: z.number().int().min(64).max(320).optional().describe("width of the measuring frame in pixels (default 160)"),
         max_objects: z.number().int().min(1).max(80).optional().describe("objects to measure at most (default 40, the largest first)"),
         annotate: z.boolean().optional().describe("also return the frame with a numbered box and the name of each visible object (the same numbers as the text)"),
+        overdraw: z.union([z.boolean(), z.number().int().min(1).max(254)]).optional().describe('also count the surfaces on each pixel with an additive pass: layers per pixel (average, max), the share of the frame above N layers (true: N = 4, or give N) and the objects that fill the most pixels; claims "overdraw avg <= 2.5", "overdraw max <= 12", "overdraw over <= 20%"'),
         seed: seedParam,
         fixed_dt: dtParam,
       },
@@ -866,9 +922,92 @@ export function createServer(options: ServerOptions = {}): McpServer {
           ...(a.size ? { size: a.size } : {}),
           ...(a.max_objects ? { maxObjects: a.max_objects } : {}),
           ...(a.annotate ? { annotate: true } : {}),
+          ...(a.overdraw !== undefined && a.overdraw !== false ? { overdraw: a.overdraw } : {}),
         });
         const t = formatLook(r, { maxObjects: tier === "cheap" ? 12 : 40 });
         return { content: [{ type: "text" as const, text: t }, ...(r.image ? [{ type: "image" as const, data: r.image.toString("base64"), mimeType: "image/png" }] : [])], ...(r.ok ? {} : { isError: true }) };
+      }),
+  );
+
+  tool(
+    "three_layout",
+    {
+      title: "Is the world built right: floating, sunk, cutting through, z-fighting, wrong size; layout claims",
+      description:
+        "After you place, move or scale objects. Opens the page headless, reads every object's world-space triangles and finds: objects that float above or are sunk into what is under them, surfaces that cut through each other, surfaces in one plane that z-fight, a size far from the real thing its name says (\"Tree\" 0.09 tall), and metal or unlit objects that render black. Each finding names the objects and the move that fixes it. `expect` claims pass or fail with what was measured and a fix: \"Crate on Table\", \"Lamp above|below|left of|right of|in front of|behind|inside|near|touches Bench\", \"Robot faces camera\", \"Car upright\", \"Car grounded\", \"Car real size\", \"Tree height 4..12\", \"count Tree* >= 3\", plus three_look's \"car visible >= 5%\". `spec`: a JSON file with expect, allow, checks, tolerance and steps, for CI. Read-only.",
+      inputSchema: {
+        ...pageParams,
+        wait: z.number().int().min(0).max(30000).optional(),
+        steps: playStep,
+        expect: z.array(z.string().max(300)).max(200).optional().describe(`claims: ${CLAIM_SHAPES.slice(0, 6).join("; ")}; ... (glob names like Tree* apply to every match)`),
+        spec: z.string().optional().describe("JSON spec file (relative to the project): {expect, allow, checks, tolerance, wait, steps, seed, entry, root}; arguments given here win"),
+        allow: z.array(z.string().max(200)).max(100).optional().describe("object names or globs the automatic checks leave alone (a drone that flies, clouds)"),
+        checks: z.array(z.enum(AUTO_CHECKS as unknown as [LayoutRule, ...LayoutRule[]])).optional().describe(`automatic checks to run (default all): ${AUTO_CHECKS.join(", ")}`),
+        auto: z.boolean().optional().describe("false: judge only the claims (default true)"),
+        tolerance: z.number().min(0).max(1e6).optional().describe("distance in scene units that still counts as touching (0 or left out: 0.1% of the scene's size)"),
+        max_objects: z.number().int().min(1).max(200).optional().describe("objects to check at most (default 60, the largest first)"),
+        limit: z.number().int().min(1).max(200).optional().describe("findings in the answer at most (default 20 cheap, 60 premium)"),
+        seed: seedParam,
+        fixed_dt: dtParam,
+      },
+      outputSchema: LayoutOutput,
+      annotations: { ...READ, idempotentHint: false, openWorldHint: true },
+    },
+    async (a) =>
+      guard(async () => {
+        let spec: LayoutSpec = {};
+        if (a.spec) {
+          // a spec is a .json file inside the project (also after following links)
+          const file = where(a.spec);
+          if (!/\.json$/i.test(file)) return failure(`spec must be a .json file: ${a.spec}`);
+          // confinement first, so the answer does not say whether a file outside the project exists
+          const outside = (root: string, x: string): boolean => {
+            const inside = relative(root, x);
+            return inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside);
+          };
+          if (outside(base, resolve(file))) return failure(`spec must be inside the project (${base}): ${a.spec}`);
+          let real: string;
+          try {
+            real = realpathSync(file);
+          } catch {
+            return failure(`spec not found: ${a.spec}`);
+          }
+          if (outside(realpathSync(base), real)) return failure(`spec must be inside the project (${base}): ${a.spec}`);
+          // open once and look at the open file, not the path
+          let text: string;
+          const fd = openSync(real, "r");
+          try {
+            const st = fstatSync(fd);
+            if (!st.isFile()) return failure(`spec not found: ${a.spec}`);
+            if (st.size > 1_000_000) return failure(`spec is larger than 1 MB: ${a.spec}`);
+            text = readFileSync(fd, "utf8");
+          } finally {
+            closeSync(fd);
+          }
+          try {
+            spec = parseLayoutSpec(text, a.spec);
+            if (spec.root) spec.root = resolve(dirname(file), spec.root);
+          } catch (e) {
+            if (e instanceof LayoutSpecError) return failure(e.message);
+            throw e;
+          }
+        }
+        // 0 is the default (0.1% of the scene's size), also when it is the argument and the spec has a value
+        const tolerance = a.tolerance || spec.tolerance;
+        const r = await layout({
+          ...pageOpts({ ...a, entry: a.entry ?? spec.entry, root: a.root ?? spec.root, width: a.width ?? spec.width, height: a.height ?? spec.height }),
+          ...clockOpts({ seed: a.seed ?? spec.seed, fixed_dt: a.fixed_dt }),
+          ...(a.wait !== undefined ? { wait: a.wait } : spec.wait !== undefined ? { wait: spec.wait } : {}),
+          ...(a.steps ? { steps: parsePlaySteps(a.steps) } : spec.steps ? { steps: spec.steps } : {}),
+          expect: [...(spec.expect ?? []), ...(a.expect ?? [])],
+          allow: [...(spec.allow ?? []), ...(a.allow ?? [])],
+          ...(a.checks ?? spec.checks ? { checks: a.checks ?? spec.checks } : {}),
+          ...(a.auto === false ? { auto: false } : {}),
+          ...(tolerance ? { tolerance } : {}),
+          ...(a.max_objects ?? spec.maxObjects ? { maxObjects: a.max_objects ?? spec.maxObjects } : {}),
+        });
+        const cap = a.limit ?? (tier === "cheap" ? 20 : 60);
+        return result(formatLayout(r, { maxObjects: tier === "cheap" ? 12 : 40, maxFindings: cap }), layoutData(r, cap));
       }),
   );
 
@@ -913,29 +1052,43 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "Measure frames, draw calls and GPU resources",
       description:
-        "Measure a page for some seconds (after optional steps): draw calls and triangles per frame, shader programs, geometries and textures (exact, the same on every GPU), JS heap, and frame-time percentiles with the slowest frames and their cause (shader compile, GPU upload, draw calls, JS). Checks `budget` and compares with the last run of the same name (kept in .threesmith/perf/). Frame times come from software rendering: use them before/after on the same machine, not as real fps. Measure before and after every performance change.",
+        "Measure a page for some seconds (after optional steps): draw calls and triangles per frame, shader programs, geometries and textures (exact, the same on every GPU), JS heap, and frame-time percentiles with the slowest frames and their cause (shader compile, GPU upload, draw calls, JS). Checks `budget` and compares with the last run of the same name (kept in .threesmith/perf/). Frame times come from software rendering: use them before/after on the same machine, not as real fps. Measure before and after every performance change. `load: true` adds the load (first non-blank frame, shader compile waits, long tasks, bytes per asset type); `trace: true` lists the draw calls of one frame instead.",
       inputSchema: {
         ...pageParams,
         wait: z.number().int().min(0).max(30000).optional(),
         steps: playStep,
         seconds: z.number().min(0.5).max(60).optional().describe("how long to measure (default 5)"),
         budget: z
-          .object({ frameMs: z.number().optional(), calls: z.number().optional(), triangles: z.number().optional(), textures: z.number().optional(), geometries: z.number().optional(), programs: z.number().optional() })
+          .strictObject({
+            frameMs: z.number().optional(), calls: z.number().optional(), triangles: z.number().optional(), textures: z.number().optional(), geometries: z.number().optional(), programs: z.number().optional(),
+            firstFrameMs: z.number().optional(), longTaskMs: z.number().optional(), blockingMs: z.number().optional(), shaderMs: z.number().optional(), loadKb: z.number().optional(), scriptKb: z.number().optional(), modelKb: z.number().optional(), textureKb: z.number().optional(), requests: z.number().optional(),
+          })
           .optional()
-          .describe("limits: frameMs (p95), calls and triangles (max per frame), textures, geometries, programs"),
+          .describe("limits: frameMs (p95), calls and triangles (max per frame), textures, geometries, programs; load limits (they turn load on): firstFrameMs, longTaskMs (longest), blockingMs (over 50 ms per task, summed), shaderMs (waited on compiles), loadKb, scriptKb, modelKb, textureKb, requests"),
         name: z.string().optional().describe("name of the measurement for the comparison (default: the entry file)"),
         save: z.boolean().optional().describe("keep this run for the next comparison (default true)"),
+        load: z.boolean().optional().describe("also measure the load: ms to the first non-blank frame, waits on shader compiles, long tasks, bytes per asset type (model, texture, script, wasm)"),
+        trace: z.boolean().optional().describe("instead of measuring: the draw calls of one frame in order (three object, material, program, triangles, target, GL state set before it), with hints: same geometry + material (instance), one material on many geometries (merge), program ping-pong, redundant state calls"),
+        trace_offset: z.number().int().min(0).optional().describe("trace: first draw to list (default 0)"),
+        trace_limit: z.number().int().min(1).max(200).optional().describe(`trace: draws to list (default ${TRACE_LIMIT.cheap} on the cheap tier, ${TRACE_LIMIT.premium} on premium)`),
       },
       annotations: { ...WRITES, openWorldHint: true },
     },
     async (a) =>
       guard(async () => {
+        if (a.trace) {
+          const t = await trace({ ...pageOpts(a), ...(a.wait !== undefined ? { wait: a.wait } : {}), ...(a.steps ? { steps: parsePlaySteps(a.steps) } : {}), ...(a.trace_offset !== undefined ? { offset: a.trace_offset } : {}), limit: a.trace_limit ?? TRACE_LIMIT[tier] });
+          return text(formatTrace(t), !t.ok);
+        }
+        const both = splitBudget(a.budget);
         const r = await perf({
           ...pageOpts(a),
           ...(a.wait !== undefined ? { wait: a.wait } : {}),
           ...(a.steps ? { steps: parsePlaySteps(a.steps) } : {}),
           ...(a.seconds ? { seconds: a.seconds } : {}),
-          ...(a.budget ? { budget: a.budget as PerfBudget } : {}),
+          ...(Object.keys(both.rest).length ? { budget: both.rest as PerfBudget } : {}),
+          ...(Object.keys(both.load).length ? { loadBudget: both.load } : {}),
+          ...(a.load ? { load: true } : {}),
           ...(a.name ? { name: a.name } : {}),
           ...(a.save === false || options.readOnly ? { save: false } : {}),
         });
@@ -956,7 +1109,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
         profile: z.string().optional().describe(`${Object.keys(DEVICE_PROFILES).join(", ")} (default phone), or a .json profile (fields: width, height, deviceScaleFactor, isMobile, hasTouch, cpuThrottle, maxTextureSize, maxRenderbufferSize, textureMb, maxPixelRatio, extends)`),
         wait: z.number().int().min(0).max(30000).optional(),
         seconds: z.number().min(0.5).max(60).optional().describe("how long to measure frames (default 3)"),
-        budget: z.object({ frameMs: z.number().optional(), textureMb: z.number().optional() }).optional().describe("frameMs (p95 under the slow-down), textureMb (default: the profile's)"),
+        budget: z.strictObject({ frameMs: z.number().optional(), textureMb: z.number().optional() }).optional().describe("frameMs (p95 under the slow-down), textureMb (default: the profile's)"),
         lose_context: z.boolean().optional().describe("lose the WebGL context (as a phone does after backgrounding), restore it, and check the scene comes back: draws again, not blank, the same picture for a still scene"),
       },
       annotations: { ...READ, openWorldHint: true },
@@ -980,7 +1133,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "Run the page on two three.js releases and compare",
       description:
-        "Run the same page headless on two three.js releases (the installed one and `with`: r186, 0.186.1, next, previous, latest, or a folder with a three package; a release from npm is fetched once into $THREESMITH_HOME/three, nothing in node_modules changes) with the deterministic clock, and compare by meaning: new and gone console errors and warnings, objects lost, hidden or resized in the scene graph, renderer.info (calls, triangles, programs, textures), and the pixels with the mean luminance per object box on screen. Each change is annotated with the migration entry of the releases in between that explains it (\"expected: r188 AmbientLight ... specular\"), the ones this code uses first; a change no entry explains is flagged as a probable regression. With `bisect` (\"r160..r188\", or a comma list of releases or folders) it halves over the releases, one per release number, to the first one where the page changes against the first release (until: break counts only new errors and lost objects; `expect` claims as in three_play make it the first release where a claim fails), and explains that release's difference. Works when the page loads three through an import map, node_modules/three, a CDN three@x URL or a copied build file (not a bundled build).",
+        "Run the same page headless on two three.js releases (the installed one and `with`: r186, 0.186.1, next, previous, latest, or a folder with a three package; fetched once from npm into $THREESMITH_HOME/three, node_modules is not changed) with the deterministic clock, and compare by meaning: new and gone console errors and warnings, objects lost, hidden or resized, renderer.info, and the pixels with the luminance per object on screen. Each change carries the migration entry that explains it; one that no entry explains is flagged as a probable regression. `bisect` (\"r160..r188\", or a comma list of releases or folders) halves over the releases to the first one where the page changes (until: break counts only new errors and lost objects; `expect` claims as in three_play: the first release where a claim fails). Needs a page that loads three through an import map, node_modules/three, a CDN three@x URL or a copied build file, not a bundle.",
       inputSchema: {
         ...pageParams,
         with: z.string().optional().describe("the release to compare with: r186, 0.186.1, next, previous, latest, or a folder with a three package (needed without bisect)"),
@@ -1040,7 +1193,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
         cycles: z.number().int().min(2).max(50).optional().describe("default 5"),
         warmup_cycles: z.number().int().min(0).max(10).optional().describe("cycles not counted (default 1)"),
         budget: z
-          .object({ geometries: z.number().optional(), textures: z.number().optional(), programs: z.number().optional(), objects: z.number().optional(), scenes: z.number().optional(), undisposed: z.number().optional(), heapKb: z.number().optional() })
+          .strictObject({ geometries: z.number().optional(), textures: z.number().optional(), programs: z.number().optional(), objects: z.number().optional(), scenes: z.number().optional(), undisposed: z.number().optional(), heapKb: z.number().optional() })
           .optional()
           .describe("growth allowed per cycle"),
       },
@@ -1066,7 +1219,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "Build and check what will be deployed",
       description:
-        "Run the project's own build script (npm/pnpm/yarn/bun run build; this runs the project's code), then check the output folder: how many copies of three are bundled and its size, assets the bundle or a .gltf refers to that are missing or differ in case, root-absolute URLs that break under a sub-path host such as GitHub Pages (with the base to set), Draco/KTX2 decoder files, then open the built page headless (served under its base). `build: false` checks the output that is already there. Use it before you call a page ready to deploy.",
+        "Run the project's own build script (npm/pnpm/yarn/bun run build; this runs the project's code), then check the output folder: how many copies of three are bundled and its size (per addon, with source maps), what the source imports from three with file:line (an `import * as THREE` that escapes and blocks tree-shaking, 'three' next to 'three/webgpu', a second three install), assets the bundle or a .gltf refers to that are missing or differ in case, root-absolute URLs that break under a sub-path host such as GitHub Pages (with the base to set), Draco/KTX2 decoder files, then open the built page headless (served under its base). `build: false` checks the output that is already there. Use it before you call a page ready to deploy.",
       inputSchema: {
         path: pathParam,
         script: z.string().optional().describe("package.json script (default build)"),
@@ -1124,14 +1277,39 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "The model spec format and the ready-made kinds",
       description:
-        "The JSON model spec that three_model_build reads (a tree of named parts: box, cylinder, ellipsoid, lathe, loft, extrude, roof, tube, with expressions, mirror, repeat, bevels and textured materials), an example, and the ready-made kinds with their parameters. `kind` returns the full spec of one recipe to edit. Read-only.",
-      inputSchema: { kind: z.string().optional().describe("a recipe kind: its full spec as JSON"), short: z.boolean().optional().describe("cheat sheet only") },
+        "The JSON model spec that three_model_build reads (a tree of named parts: box, cylinder, ellipsoid, lathe, loft, extrude, roof, tube, with expressions, mirror, repeat, bevels and textured materials), an example, and the names of the ready-made kinds. `kind` gives one kind's parameters; with `spec: true` its whole spec as JSON to edit, in pages. Read-only.",
+      inputSchema: {
+        kind: z.string().optional().describe("a kind: its parameters; with spec: true its whole spec as JSON"),
+        short: z.boolean().optional().describe("cheat sheet only"),
+        spec: z.boolean().optional().describe("with kind: the whole spec as JSON, in pages (a spec is 5 to 200 KB)"),
+        page: z.number().int().min(1).max(100).optional().describe("with spec: which page (default 1)"),
+      },
       annotations: READ,
     },
-    async ({ kind, short }) =>
+    async ({ kind, short, spec, page }) =>
       guard(() => {
-        if (kind) return text(JSON.stringify(recipeSpec(kind), null, 1));
-        return text(short || tier === "cheap" ? `${SPEC_CHEAT}\n\nKinds:\n${formatKinds()}` : `${SPEC_HELP}\n\nExample:\n${JSON.stringify(EXAMPLE_SPEC, null, 1)}\n\nKinds:\n${formatKinds()}`);
+        if (kind && spec) {
+          const json = JSON.stringify(recipeSpec(kind));
+          const pages = Math.max(1, Math.ceil(json.length / SPEC_PAGE));
+          const n = page ?? 1;
+          if (n > pages) return failure(`the spec of ${kind} has ${pages} page(s)`);
+          const head = pages > 1 ? `spec of ${kind}: ${json.length.toLocaleString("en-US")} characters of JSON, page ${n} of ${pages}${n < pages ? ` (page: ${n + 1} continues; join the pages before parsing)` : " (the last)"}\n` : "";
+          return text(`${head}${json.slice((n - 1) * SPEC_PAGE, n * SPEC_PAGE)}`);
+        }
+        if (kind) {
+          const params = formatKinds(kind).trimEnd();
+          let size = "";
+          try {
+            size = `\nIts spec is ${Math.ceil(JSON.stringify(recipeSpec(kind)).length / 1024)} KB of JSON: spec: true returns it (in pages) when you want to edit it; to build it, three_model_build {kind, params} is enough.`;
+          } catch (e) {
+            if (!params) throw e; // not a kind at all: the error lists the known ones
+            size = "\nA generator without a spec: build it with three_model_build {kind, params}.";
+          }
+          return text(`${params || kind}${size}`);
+        }
+        const names = kindNames();
+        const kindsLine = `Kinds (${names.length}; three_model_spec {kind} gives the parameters of one):\n${names.join(", ")}`;
+        return text(short || tier === "cheap" ? `${SPEC_CHEAT}\n\n${kindsLine}` : `${SPEC_HELP}\n\nExample:\n${JSON.stringify(EXAMPLE_SPEC, null, 1)}\n\n${kindsLine}`);
       }),
   );
 
@@ -1174,11 +1352,34 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "See a model as text",
       description:
-        "Draw a .glb as text for agents that cannot see pictures: front, side and top views made of letters (one letter per part), a table of the parts with sizes, and the parts that do not touch the rest (a wheel without an axle, a roof above its house). Use it after every build to check shape, proportions and that everything is attached. Read-only.",
-      inputSchema: { file: fileParam, only: z.enum(["front", "side", "top"]).optional(), width: z.number().int().min(20).max(160).optional(), path: pathParam },
+        "Draw a .glb as text for agents that cannot see pictures: front, side and top views made of letters (one letter per part), a table of the parts with sizes, and the parts that do not touch the rest (a wheel without an axle, a roof above its house). Use it after every build to check shape, proportions and that everything is attached. `render: true` adds a turntable picture drawn by the project's three.js: `views` around the model on one contact sheet, fixed lighting, size-capped. Read-only.",
+      inputSchema: {
+        file: fileParam,
+        only: z.enum(["front", "side", "top"]).optional(),
+        width: z.number().int().min(20).max(160).optional(),
+        path: pathParam,
+        render: z.boolean().optional().describe("Also return a turntable picture (needs Chromium and three installed in the project)."),
+        views: z.number().int().min(RENDER_LIMITS.views[0]).max(RENDER_LIMITS.views[1]).optional().describe("With render: views around the model (default 8)."),
+        size: z.number().int().min(RENDER_LIMITS.size[0]).max(RENDER_LIMITS.size[1]).optional().describe("With render: pixels per view (default 200)."),
+        elevation: z.number().min(RENDER_LIMITS.elevation[0]).max(RENDER_LIMITS.elevation[1]).optional().describe("With render: camera height above the horizon in degrees (default 20)."),
+      },
       annotations: READ,
     },
-    async ({ file, only, width, path }) => guard(() => text(viewModel(resolve(projectRootOf(where(path)), file), { ...(only ? { only } : {}), ...(width ? { width } : {}) }))),
+    async ({ file, only, width, path, render, views, size, elevation }) =>
+      guard(async () => {
+        const model = resolve(projectRootOf(where(path)), file);
+        const view = viewModel(model, { ...(only ? { only } : {}), ...(width ? { width } : {}) });
+        if (!render) return text(view);
+        let r: Awaited<ReturnType<typeof renderModel>>;
+        try {
+          r = await renderModel(model, { size: size ?? 200, ...(views ? { views } : {}), ...(elevation !== undefined ? { elevation } : {}), maxBytes: 1_000_000 });
+        } catch (e) {
+          return text(`${view}\n\nmodel render failed: ${(e as Error).message}`, true);
+        }
+        const content: Content[] = [{ type: "text", text: `${view}\n\n${formatRender(r)}` }];
+        if (r.sheet) content.push({ type: "image", data: r.sheet.toString("base64"), mimeType: "image/png" });
+        return { content, ...(r.ok ? {} : { isError: true }) };
+      }),
   );
 
   tool(
@@ -1353,7 +1554,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
     {
       title: "Look at and drive the live page",
       description:
-        "Work with the page three_session started, without reloading it. op eval runs JS in the page and returns the value as compact JSON (vectors as [x,y,z], colours as hex, objects as type/name/position), with `scene`, `camera`, `renderer` (the last ones rendered), `$('name')` (getObjectByName), `$$('Type')` and `THREE` (when global) in scope; a single expression is returned, statements need `return`. op steps runs interactions (click, press, drag, wheel, wait, wait-for); op frames waits n animation frames; op until waits until a JS expression is true; op screenshot returns the picture; op inspect reads the scene graph and why objects are not visible; op look measures the frame as text (as three_look, with expect claims and annotate); op textures lists every texture with its slot, size, colour space and GPU memory, and the mistakes (a colour map read as linear, a data map read as sRGB, too big); op diff compares the scene with the last op diff (added, removed, moved, hidden, new material); op reload loads edited files (state starts over); op errors lists the errors so far. Every answer ends with the new console and page errors.",
+        "Work with the page three_session started, without reloading it. op eval runs JS in the page and returns the value as compact JSON (vectors as [x,y,z], colours as hex, objects as type/name/position); in scope: `scene`, `camera`, `renderer` (the last ones rendered), `$('name')` (getObjectByName), `$$('Type')` and `THREE` when global; one expression is returned, statements need `return`. op steps runs interactions; frames waits n animation frames; until waits for a JS expression to be true; screenshot returns the picture; inspect reads the scene graph and why objects are not visible; look measures the frame as text (as three_look); textures lists every texture with slot, size, colour space, GPU memory and mistakes; diff compares the scene with the last diff; reload loads edited files (state starts over); errors lists the errors so far. Every answer ends with the new console and page errors.",
       inputSchema: {
         op: z.enum(["eval", "steps", "frames", "until", "screenshot", "inspect", "look", "textures", "diff", "reload", "errors"]),
         name: z.string().optional(),
@@ -1491,8 +1692,11 @@ export function createServer(options: ServerOptions = {}): McpServer {
             const c = recordLessonFeedback(id, verdict);
             return text(`recorded: ${id} ${verdict} (helped ${c.helped}, wrong ${c.wrong} on this machine)`);
           }
-          const hit = findLesson(id);
-          return hit ? text(formatLesson(hit)) : failure(`no lesson ${id}; three_lessons with query lists them.`);
+          const local = readLocal();
+          const hit = findLesson(id, local);
+          if (hit) return text(formatLesson(hit));
+          const hints = suggestLessonIds(id, local);
+          return failure(hints.length ? `no lesson ${id}. Did you mean ${hints.join(", ")}?` : `no lesson ${id}; three_lessons with query lists them.`);
         }
         let hits: LessonHit[];
         if (error) hits = lessonsForError(error, { limit: max });
@@ -1589,10 +1793,10 @@ export function createServer(options: ServerOptions = {}): McpServer {
       {
         title: "Run a Threesmith tool",
         description: `Run one of Threesmith's three.js tools by name: {"tool": "review", "args": {"only_new": true}}. The tools, by set, as name (what it is for):\n${catalogue(leanTools)}\nRead a tool's parameters first with three_help {"tool": name}; a call with a wrong or unknown argument answers with the parameters. Results are the tool's own.`,
-        inputSchema: {
+        inputSchema: strictInput("three", {
           tool: z.string().describe("the tool to run, e.g. review, check, api, doctor (with or without three_)"),
           args: z.union([z.record(z.string(), z.unknown()), z.string()]).optional().describe("the tool's arguments as an object (a JSON string also works), as three_help lists them"),
-        },
+        }),
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       },
       (async ({ tool: name, args }: { tool: string; args?: Record<string, unknown> | string }, extra: unknown) => {
@@ -1609,10 +1813,10 @@ export function createServer(options: ServerOptions = {}): McpServer {
         title: "Threesmith tools and their parameters",
         description:
           'What a Threesmith tool does and takes. {"tool": "review"}: its description and parameters, to read before the first call. {"query": "black screen"}: the tools that match the words, the best one in full. No arguments: every tool, by set. Read-only.',
-        inputSchema: {
+        inputSchema: strictInput("three_help", {
           tool: z.string().optional().describe("a tool name, e.g. review or three_review"),
           query: z.string().optional().describe("words for what you want to do"),
-        },
+        }),
         annotations: READ,
       },
       (async (input: { tool?: string; query?: string }) => {
@@ -1656,6 +1860,24 @@ export function createServer(options: ServerOptions = {}): McpServer {
   return server;
 }
 
+/**
+ * One tool's mistake must not take the server down with it: an exception thrown outside a call's promise (a library
+ * that throws from a timer, a rejected promise nobody awaits) is written to stderr and the server keeps answering.
+ */
+export function keepServing(proc: NodeJS.Process = process): void {
+  const say = (kind: string) => (e: unknown) => {
+    const message = e instanceof Error ? (e.stack ?? e.message) : String(e);
+    try {
+      proc.stderr.write(`threesmith mcp: ${kind} outside a tool call; the server keeps running\n${message.split("\n").slice(0, 6).join("\n")}\n`);
+    } catch {
+      /* stderr is gone: nothing to tell */
+    }
+  };
+  proc.on("uncaughtException", say("an exception"));
+  proc.on("unhandledRejection", say("a rejected promise"));
+}
+
 export async function serveStdio(options: ServerOptions = {}): Promise<void> {
+  keepServing();
   await createServer(options).connect(new StdioServerTransport());
 }

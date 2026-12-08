@@ -1,5 +1,6 @@
 import type { MigratePlan } from "./migrate.js";
 import { formatReadiness } from "./webgpu.js";
+import { formatPatches } from "./patches.js";
 
 /** The plan as compact text: one line per change, the TO DO list with file:line, what will look different. */
 export function formatMigrate(p: MigratePlan, opts: { detail?: "brief" | "full" } = {}): string {
@@ -12,6 +13,7 @@ export function formatMigrate(p: MigratePlan, opts: { detail?: "brief" | "full" 
   if (p.from < p.data.min) out.push(`note: the migration data starts at r${p.data.min}; changes before it are not listed. Move in steps of about 10 releases.`);
   if (!changes) {
     out.push(`No change between r${p.from} and r${p.to} shows in this code (${p.filesScanned} file(s) scanned, ${p.notFound.length} change(s) checked).`);
+    if (p.patches) out.push(...formatPatches(p.patches, cap(10)));
     if (p.webgpu) out.push(...formatReadiness(p.webgpu, { drafts: full ? Number.POSITIVE_INFINITY : 3 }));
     return out.join("\n");
   }
@@ -37,6 +39,7 @@ export function formatMigrate(p: MigratePlan, opts: { detail?: "brief" | "full" 
     for (const a of p.appearance.slice(0, cap(12))) out.push(`  r${a.release} [${a.id}] ${a.title}. ${a.note ?? `${a.where.length} place(s), e.g. ${a.where[0]!.file}:${a.where[0]!.line}.`} ${a.todo}`);
     out.push("  Take a three_check baseline before the upgrade and compare after it: these changes are expected, not regressions.");
   }
+  if (p.patches) out.push(...formatPatches(p.patches, cap(10)));
   if (p.fixable) out.push("", "Next: three_migrate with write: true for the exact rewrites (undoable); then the TO DO list, with three_api for every replacement; then three_review.");
   else out.push("", "Next: the TO DO list, with three_api for every replacement; then three_review.");
   if (full && p.notFound.length) {

@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "threesmith@0.5.0",
+        "threesmith@0.7.3",
         "mcp",
         "--tier",
         "premium"

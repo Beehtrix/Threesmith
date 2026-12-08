@@ -6,6 +6,7 @@ import type { FrameRecord } from "./runtime.js";
 import type { PlayStep } from "./steps.js";
 import type { PageOptions } from "./page.js";
 import { formatIssues, round, safeName, signed, type Writer } from "./util.js";
+import { formatLoad, judgeLoad, LOAD_EVAL, LOAD_INIT, summarizeLoad, type LoadBudget, type LoadBudgetResult, type LoadRaw, type LoadReport } from "./load.js";
 
 /**
  * Measures a page over a few seconds: frame intervals from requestAnimationFrame (percentiles and the slowest frames,
@@ -56,6 +57,10 @@ export interface PerfOptions extends PageOptions {
   save?: boolean;
   /** Writes the comparison file; the lead passes the journal's writer. Default: a plain write. */
   write?: Writer;
+  /** Also measure the load (load.ts): first non-blank frame, shader compile waits, long tasks, bytes per asset type. On when loadBudget is given. */
+  load?: boolean;
+  /** Limits on the load; a run over one of them fails. */
+  loadBudget?: LoadBudget;
 }
 
 export interface Stats {
@@ -159,6 +164,9 @@ export interface PerfResult extends PerfSummary {
   saved: boolean;
   issues: Issue[];
   note: string;
+  /** With load: the load of the page (load.ts). */
+  load?: LoadReport;
+  loadBudgets?: LoadBudgetResult[];
 }
 
 export function stats(values: number[]): Stats {
@@ -275,7 +283,9 @@ export function summarize(frames: FrameRecord[], o: { budget?: PerfBudget; previ
 export async function perf(opts: PerfOptions): Promise<PerfResult> {
   const name = opts.name ?? basename(opts.entry ?? "index.html").replace(/\.html?$/, "");
   const seconds = Math.min(Math.max(opts.seconds ?? 5, PERF_SECONDS.min), PERF_SECONDS.max);
-  const o = await openRunPage(opts);
+  const wantLoad = opts.load === true || Object.keys(opts.loadBudget ?? {}).length > 0;
+  const o = await openRunPage(wantLoad ? { ...opts, extraInit: [...(opts.extraInit ?? []), LOAD_INIT] } : opts);
+  let loadRaw: LoadRaw | null = null;
   const file = perfFile(o.stateDir, name);
   let frames: FrameRecord[] = [];
   let heapMb: number | undefined;
@@ -290,6 +300,7 @@ export async function perf(opts: PerfOptions): Promise<PerfResult> {
         await o.page.waitForTimeout(seconds * 1000);
         frames = (await o.page.evaluate("(() => { const r = window.__tsRun.rec || []; window.__tsRun.rec = null; return r; })()")) as FrameRecord[];
         breakdown = ((await o.page.evaluate(BREAKDOWN_EVAL).catch(() => null)) as Breakdown | null) ?? undefined;
+        if (wantLoad) loadRaw = (await o.page.evaluate(LOAD_EVAL).catch(() => null)) as LoadRaw | null;
         try {
           const cdp = await o.cdp();
           const heap = (await cdp.send("Runtime.getHeapUsage")) as { usedSize: number };
@@ -320,8 +331,11 @@ export async function perf(opts: PerfOptions): Promise<PerfResult> {
     (opts.write ?? defaultWriter)(file, `${JSON.stringify(keep, null, 2)}\n`);
     saved = true;
   }
-  const ok = !o.issues.some((i) => i.severity === "error") && s.budgets.every((b) => b.ok) && frames.length > 0;
-  return { ...s, ok, url: o.url, name, seconds, file, saved, issues: o.issues, ...(breakdown ? { breakdown } : {}) };
+  const load = loadRaw ? summarizeLoad(loadRaw, o.url) : undefined;
+  const loadBudgets = load ? judgeLoad(load, opts.loadBudget ?? {}) : [];
+  const loadOk = loadBudgets.every((b) => b.ok) && (!wantLoad || !Object.keys(opts.loadBudget ?? {}).length || !!load);
+  const ok = !o.issues.some((i) => i.severity === "error") && s.budgets.every((b) => b.ok) && frames.length > 0 && loadOk;
+  return { ...s, ...(loadOk ? {} : { verdict: "over budget" as const }), ok, url: o.url, name, seconds, file, saved, issues: o.issues, ...(breakdown ? { breakdown } : {}), ...(load ? { load, loadBudgets } : {}) };
 }
 
 const fmt = (s: Stats) => `p50 ${s.p50}  p95 ${s.p95}  p99 ${s.p99}  max ${s.max}`;
@@ -342,6 +356,7 @@ export function formatPerf(r: PerfResult): string {
     for (const rep of b.repeats.slice(0, 4)) out.push(`  ${rep.count} meshes share one ${rep.geometry} and one ${rep.material} (e.g. ${rep.example}): one InstancedMesh draws them in 1 call instead of ${rep.count}`);
   }
   for (const b of r.budgets) out.push(`${b.ok ? "ok  " : "OVER"} budget ${b.metric} ${b.actual} (limit ${b.limit})`);
+  if (r.load) out.push(...formatLoad(r.load, r.loadBudgets));
   if (r.previous && r.delta) {
     const d = r.delta;
     out.push(

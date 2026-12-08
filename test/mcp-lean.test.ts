@@ -54,6 +54,21 @@ describe("lean mode", () => {
     expect(textOf(str)).toMatch(/three r\d+/);
   });
 
+  it("refuses an unknown argument of three and three_help instead of dropping it", async () => {
+    const c = await client({ lean: true });
+    const typo = (await c.callTool({ name: "three", arguments: { tool: "rules", arg: { category: "nope-not-a-cat" } } })) as Result;
+    expect(typo.isError).toBe(true);
+    expect(textOf(typo)).toContain('unknown argument "arg" (did you mean "args"?)');
+    expect(textOf(typo)).not.toContain("rule(s)");
+    const help = (await c.callTool({ name: "three_help", arguments: { tol: "perf" } })) as Result;
+    expect(help.isError).toBe(true);
+    expect(textOf(help)).toContain('did you mean "tool"');
+    // the right keys still work
+    expect(textOf(await c.callTool({ name: "three_help", arguments: { tool: "perf" } }))).toContain("trace_limit");
+    const listed = (await c.listTools()).tools.find((t) => t.name === "three")!;
+    expect(listed.inputSchema).toMatchObject({ additionalProperties: false, required: ["tool"] });
+  });
+
   it("keeps the read-only refusals and tool sets", async () => {
     const c = await client({ lean: true, readOnly: true, tools: "core" });
     const dir = project({ "package.json": "{}", "a.js": "import * as THREE from 'three';\nnew THREE.BoxBufferGeometry();\n" });

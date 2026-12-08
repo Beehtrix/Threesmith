@@ -285,7 +285,7 @@ export function inspectModel(source: string | Uint8Array, name = "model.glb"): M
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   const seen = new Set<number>();
 
-  const walk = (index: number, parent: Mat, parentPath: string, depth: number): void => {
+  const visit = (index: number, parent: Mat, parentPath: string, depth: number): void => {
     const node = json.nodes?.[index];
     if (!node) throw new ModelError(`${file}: node ${index} does not exist`);
     if (seen.has(index)) throw new ModelError(`${file}: node ${index} is reached twice (cycle or shared child)`);
@@ -352,7 +352,14 @@ export function inspectModel(source: string | Uint8Array, name = "model.glb"): M
     }
     nodes.push({ index, name, path, depth, mesh: node.mesh === undefined ? undefined : (json.meshes?.[node.mesh]?.name ?? `mesh_${node.mesh}`), triangles, scale: ownScale(node, local), mirrored: determinant3(world) < 0 && determinant3(parent) >= 0, origin: [at(world, 12), at(world, 13), at(world, 14)] });
     if (node.children !== undefined && !Array.isArray(node.children)) throw new ModelError(`${file}: node ${index} children must be a list`);
-    for (const child of node.children ?? []) walk(child, world, path, depth + 1);
+    const kids = node.children ?? [];
+    for (let k = kids.length - 1; k >= 0; k--) todo.push({ index: kids[k] as number, parent: world, parentPath: path, depth: depth + 1 });
+  };
+  // the tree is walked from a list, not by calling itself: its depth (checked when the file was read) costs no stack
+  const todo: { index: number; parent: Mat; parentPath: string; depth: number }[] = [];
+  const walk = (index: number, parent: Mat, parentPath: string, depth: number): void => {
+    todo.push({ index, parent, parentPath, depth });
+    for (let next = todo.pop(); next; next = todo.pop()) visit(next.index, next.parent, next.parentPath, next.depth);
   };
 
   if (json.scene !== undefined && !json.scenes?.[json.scene]) throw new ModelError(`${file}: scene ${json.scene} does not exist`);

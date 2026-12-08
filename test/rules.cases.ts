@@ -274,6 +274,11 @@ export const CASES: RuleCase[] = [
     quiet: { "a.js": `${T}const material = new THREE.MeshStandardMaterial();\nmaterial.color.set(0xff0000);\nlabel.style.color = '#ffffff';\n` },
   },
   {
+    id: "readonly-transform-assign",
+    fire: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry());\nmesh.position = new THREE.Vector3(1, 2, 3);\nmesh.rotation = new THREE.Euler(0, 1, 0);\nmesh.scale = 2;\nmesh.quaternion = new THREE.Quaternion();\n` },
+    quiet: { "a.js": `${T}const mesh = new THREE.Mesh(new THREE.BoxGeometry());\nmesh.position.set(1, 2, 3);\nmesh.position.x = 1;\nmesh.position.copy(v);\nmesh.scale.multiplyScalar(2);\nif (mesh.position == v) {}\nclass Particle { constructor() { this.position = new THREE.Vector3(); } }\nconst particle = { position: null };\nparticle.position = new THREE.Vector3();\nconst light = new THREE.PointLight();\nlight.color = '#ffffff';\n` },
+  },
+  {
     id: "rotation-degrees",
     fire: { "a.js": `${T}mesh.rotation.x = 90;\ncube.rotation.set(0, 180, 0);\nplane.rotateX(-90);\ncube.rotateY(180);\nplane.geometry.rotateZ(-270);\n` },
     quiet: { "a.js": `${T}mesh.rotation.x = Math.PI / 2;\ncube.rotation.set(0, 1.5, 0);\nmesh.rotation.y = 0.90;\nmesh.rotateX(Math.PI / 2);\nmesh.rotateX(-Math.PI / 2);\nmesh.rotateY(0.5);\nmesh.rotateY(delta * 2);\nmesh.rotateZ(angle);\nmesh.rotateX(90.5);\nmesh.rotateX(0.90);\nmesh.rotateY(1800);\nmesh.rotateX(THREE.MathUtils.degToRad(90));\n` },

@@ -69,6 +69,8 @@ export function buildModel(request: BuildRequest): BuildResult {
   // a library asset id is "<category>/<slug>": the file is named after the slug
   const name = (request.name ?? request.kind?.split("/").pop() ?? nameOf(request.spec) ?? "model").replace(/\.glb$/i, "");
   const info = inspectModel(glb, `${name}.glb`);
+  // whatever the numbers in the spec multiplied up to: a model whose box is not finite is not written
+  if (info.bounds && !info.bounds.size.every((v) => Number.isFinite(v) && v < 1e7)) throw new BuildError(`the model would be ${info.bounds.size.map((v) => (Number.isFinite(v) ? v.toExponential(1) : "infinite")).join(" x ")} m: sizes must be finite and below 10,000 km; nothing was built`);
   const report = lintModel(info, built.archetype ? { archetype: library.resolve(built.archetype) } : {});
   const size = info.bounds?.size.map((v) => v.toFixed(2)).join(" x ") ?? "?";
   const summary = `built ${name}.glb: ${(glb.length / 1024).toFixed(0)} KB, ${info.triangles.toLocaleString("en-US")} triangles, ${info.nodes.length} nodes, ${size} m (x y z), lint ${report.overall}/100${report.archetype ? ` (checked as ${report.archetype})` : ""}`;

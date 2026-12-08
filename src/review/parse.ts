@@ -11,6 +11,18 @@ import type { Ctx, Report, Rule } from "./types.js";
 
 /** Index of the closing quote of the string literal that starts at `i` (template literals with `${}` included). */
 export function stringEnd(text: string, i: number): number {
+  // templates inside `${}` inside templates: past any depth real code has, the rest counts as one string
+  if (templateDepth > 200) return text.length;
+  templateDepth++;
+  try {
+    return stringEndIn(text, i);
+  } finally {
+    templateDepth--;
+  }
+}
+let templateDepth = 0;
+
+function stringEndIn(text: string, i: number): number {
   const q = text[i];
   for (let j = i + 1; j < text.length; j++) {
     const c = text[j];
@@ -31,22 +43,55 @@ export function stringEnd(text: string, i: number): number {
 
 const CLOSE: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
 
+/**
+ * Bracket pairs already found, per text (the last few big ones): rules ask for the same brackets again and again, and
+ * a file with thousands of unclosed `{` would otherwise be read to its end once per bracket.
+ */
+const closeCache: { text: string; pairs: Map<number, number> }[] = [];
+function pairsOf(text: string): Map<number, number> | undefined {
+  if (text.length < 2048) return undefined;
+  for (const c of closeCache) if (c.text === text) return c.pairs;
+  const entry = { text, pairs: new Map<number, number>() };
+  closeCache.unshift(entry);
+  if (closeCache.length > 4) closeCache.pop();
+  return entry.pairs;
+}
+
 /** Index of the bracket that closes the one at `open` ("(", "[" or "{"), skipping strings; -1 when unbalanced. */
 export function closeOf(text: string, open: number): number {
+  const pairs = pairsOf(text);
+  const hit = pairs?.get(open);
+  if (hit !== undefined) return hit;
   const stack: string[] = [];
+  const opens: number[] = [];
+  // every bracket still open when the scan fails has no closing bracket either
+  const fail = (): number => {
+    if (pairs) for (const o of opens) pairs.set(o, -1);
+    return -1;
+  };
   for (let i = open; i < text.length; i++) {
     const c = text[i] as string;
     if (c === '"' || c === "'" || c === "`") {
       i = stringEnd(text, i);
       continue;
     }
-    if (c in CLOSE) stack.push(CLOSE[c] as string);
-    else if (c === ")" || c === "]" || c === "}") {
-      if (stack.pop() !== c) return -1;
+    if (c === "(" || c === "[" || c === "{") {
+      const known = i === open ? undefined : pairs?.get(i);
+      if (known !== undefined) {
+        if (known < 0) return fail();
+        i = known;
+        continue;
+      }
+      stack.push(CLOSE[c] as string);
+      opens.push(i);
+    } else if (c === ")" || c === "]" || c === "}") {
+      if (stack[stack.length - 1] !== c) return fail();
+      stack.pop();
+      pairs?.set(opens.pop() as number, i);
       if (!stack.length) return i;
     }
   }
-  return -1;
+  return fail();
 }
 
 /** The (...) argument list of a call whose name ends right before `at` (where "(" is expected after spaces). */
@@ -128,7 +173,7 @@ function literalAt(file: SourceFile, i: number): GlslCode | undefined {
 }
 
 /** Resolve the value of `vertexShader:` / `fragmentShader:` to its GLSL, when it is a literal or a plain constant. */
-function resolveValue(files: SourceFile[], file: SourceFile, at: number): GlslCode | undefined {
+function resolveValue(files: SourceFile[], file: SourceFile, at: number, constOf: (file: SourceFile, name: string) => GlslCode | undefined): GlslCode | undefined {
   const text = file.text;
   let i = at;
   while (/\s/.test(text[i] ?? "")) i++;
@@ -148,7 +193,7 @@ function resolveValue(files: SourceFile[], file: SourceFile, at: number): GlslCo
   }
   const id = /^([A-Za-z_$][\w$]*)\s*(?:\.\s*trim\s*\(\s*\)\s*)?(?=[,}\s)])/.exec(text.slice(i, i + 80));
   if (!id?.[1]) return undefined;
-  return resolveConst(files, file, id[1]);
+  return constOf(file, id[1]);
 }
 
 /** A `const name = <string literal>` in this file, or `export const name = ...` in another one. */
@@ -176,8 +221,26 @@ function valueAfter(options: string, key: string): number | undefined {
 }
 
 /** Every `new ShaderMaterial({...})` / `new RawShaderMaterial({...})` with an inline options object. */
+const materialCache = new WeakMap<SourceFile[], { files: SourceFile[]; uses: ShaderMaterialUse[] }>();
+
+/** The same, read once per review: every shader rule asks for it. */
 export function shaderMaterials(files: SourceFile[], scope: SourceFile[]): ShaderMaterialUse[] {
+  const hit = materialCache.get(scope);
+  if (hit && hit.files === files) return hit.uses;
+  const uses = readShaderMaterials(files, scope);
+  materialCache.set(scope, { files, uses });
+  return uses;
+}
+
+function readShaderMaterials(files: SourceFile[], scope: SourceFile[]): ShaderMaterialUse[] {
   const out: ShaderMaterialUse[] = [];
+  // `vertexShader: vs` in a thousand materials is one lookup of `vs`, not a thousand
+  const consts = new Map<string, GlslCode | undefined>();
+  const constOf = (file: SourceFile, name: string): GlslCode | undefined => {
+    const key = `${file.path}\u0000${name}`;
+    if (!consts.has(key)) consts.set(key, resolveConst(files, file, name));
+    return consts.get(key);
+  };
   for (const file of scope) {
     for (const m of file.text.matchAll(/new\s+(?:[\w$]+\.)?(RawShaderMaterial|ShaderMaterial)\s*\(\s*\{/g)) {
       const open = (m.index ?? 0) + m[0].length - 1;
@@ -190,7 +253,7 @@ export function shaderMaterials(files: SourceFile[], scope: SourceFile[]): Shade
         const v = valueAfter(options, key);
         if (v === undefined) continue;
         // shorthand `{ vertexShader }` resolves the constant of the same name
-        const code = options[v - 1] === ":" ? resolveValue(files, file, open + v) : resolveConst(files, file, key);
+        const code = options[v - 1] === ":" ? resolveValue(files, file, open + v, constOf) : constOf(file, key);
         if (code) use[slot] = code;
       }
       out.push(use);
@@ -292,17 +355,29 @@ export function buildExports(root: string): BuildExports | undefined {
 
 const LOOP_NAMES = "animate|render|update|tick|loop|frame|draw|onFrame|renderLoop|mainLoop|gameLoop|animation";
 
-/** Bodies of functions that run every frame. */
+const loopCache = new WeakMap<SourceFile, { start: number; end: number }[]>();
+
+/** Bodies of functions that run every frame (read once per file: a dozen rules ask). */
 export function loopBodies(f: SourceFile): { start: number; end: number }[] {
+  let found = loopCache.get(f);
+  if (!found) {
+    found = readLoopBodies(f);
+    loopCache.set(f, found);
+  }
+  // a copy: callers add their own blocks to the list
+  return [...found];
+}
+
+function readLoopBodies(f: SourceFile): { start: number; end: number }[] {
   const out: { start: number; end: number }[] = [];
   const res = [
-    new RegExp(String.raw`function\s+(?:${LOOP_NAMES})\w*\s*\([^)]*\)\s*\{`, "g"),
-    new RegExp(String.raw`(?:const|let|var)\s+(?:${LOOP_NAMES})\w*\s*=\s*(?:async\s*)?(?:function\s*\w*\s*)?\([^)]*\)\s*(?:=>\s*)?\{`, "g"),
-    new RegExp(String.raw`^\s*(?:async\s+)?(?:${LOOP_NAMES})\w*\s*\([^)]*\)\s*\{`, "gm"),
-    /setAnimationLoop\(\s*(?:async\s*)?(?:function\s*\w*\s*)?\([^)]*\)\s*(?:=>\s*)?\{/g,
-    /requestAnimationFrame\(\s*(?:async\s*)?(?:function\s*\w*\s*)?\([^)]*\)\s*(?:=>\s*)?\{/g,
+    new RegExp(String.raw`function\s+(?:${LOOP_NAMES})\w*\s*\([^)]{0,400}\)\s*\{`, "g"),
+    new RegExp(String.raw`(?:const|let|var)\s+(?:${LOOP_NAMES})\w*\s*=\s*(?:async\s*)?(?:function\s*\w*\s*)?\([^)]{0,400}\)\s*(?:=>\s*)?\{`, "g"),
+    new RegExp(String.raw`^\s*(?:async\s+)?(?:${LOOP_NAMES})\w*\s*\([^)]{0,400}\)\s*\{`, "gm"),
+    /setAnimationLoop\(\s*(?:async\s*)?(?:function\s*\w*\s*)?\([^)]{0,400}\)\s*(?:=>\s*)?\{/g,
+    /requestAnimationFrame\(\s*(?:async\s*)?(?:function\s*\w*\s*)?\([^)]{0,400}\)\s*(?:=>\s*)?\{/g,
     // React Three Fiber runs useFrame callbacks every frame
-    /\buseFrame\(\s*(?:async\s*)?(?:function\s*\w*\s*\([^)]*\)|\([^)]*\)\s*=>|[\w$]+\s*=>)\s*\{/g,
+    /\buseFrame\(\s*(?:async\s*)?(?:function\s*\w*\s*\([^)]{0,400}\)|\([^)]{0,400}\)\s*=>|[\w$]+\s*=>)\s*\{/g,
   ];
   for (const re of res) {
     for (const m of f.text.matchAll(re)) {
@@ -315,6 +390,20 @@ export function loopBodies(f: SourceFile): { start: number; end: number }[] {
 
 
 // ---- helpers shared by the rule files ----
+
+const wholeText = new WeakMap<Ctx, string>();
+/**
+ * The text of every file of the project, also the ones that do not import three: for "does anything in the project
+ * do X" checks. A resize handler, a dispose helper or the render loop often lives in a file without a three import.
+ */
+export function whole(ctx: Ctx): string {
+  let t = wholeText.get(ctx);
+  if (t === undefined) {
+    t = ctx.files.length === ctx.three.length ? ctx.all : ctx.files.map((f) => f.text).join("\n");
+    wholeText.set(ctx, t);
+  }
+  return t;
+}
 
 export function each(ctx: Ctx, re: RegExp, report: Report, pick: (m: RegExpExecArray, f: SourceFile) => boolean = () => true): void {
   const flags = re.flags.includes("g") ? re.flags : re.flags + "g";
@@ -356,6 +445,7 @@ export function legacy(
     title,
     message,
     fix,
+    inCode: true,
     check(ctx, report) {
       each(ctx, re, report);
     },

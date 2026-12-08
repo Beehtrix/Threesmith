@@ -37,14 +37,17 @@ interface Fix {
 
 /** `text` with the contents of string literals blanked (same length), so identifier renames skip messages. */
 export function codeOnly(text: string): string {
-  const out = text.split("");
+  const out: string[] = [];
+  let from = 0;
   for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c !== "'" && c !== '"' && c !== "`") continue;
-    const end = stringEnd(text, i);
-    for (let j = i + 1; j < end && j < text.length; j++) if (out[j] !== "\n") out[j] = " ";
+    const c = text.charCodeAt(i);
+    if (c !== 39 && c !== 34 && c !== 96) continue;
+    const end = Math.min(stringEnd(text, i), text.length);
+    out.push(text.slice(from, i + 1), text.slice(i + 1, end).replace(/[^\n]/g, " "));
+    from = end;
     i = end;
   }
+  out.push(text.slice(from));
   return out.join("");
 }
 

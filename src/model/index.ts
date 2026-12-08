@@ -35,6 +35,7 @@ export { allKinds } from "../build/generators/index.js";
 export { SPEC_HELP, SPEC_CHEAT, EXAMPLE_SPEC } from "../build/spec-help.js";
 export { BuildError, type ParamDef } from "../build/params.js";
 export type { Heightmap } from "../build/glb.js";
+export { renderModel, formatRender, turntable, RENDER_LIMITS, type RenderOptions, type RenderResult, type RenderView } from "./render.js";
 
 /**
  * The one rule for a model build's output name, shared by the CLI and the MCP tool. A build always writes binary
@@ -109,9 +110,10 @@ export function recipeSpec(kind: string): Record<string, unknown> {
 }
 
 /** Every kind buildModel makes, with its parameters, as text. */
-export function formatKinds(): string {
+export function formatKinds(only?: string): string {
   const out: string[] = [];
   for (const g of kinds()) {
+    if (only !== undefined && g.kind !== only) continue;
     out.push(`${g.kind}: ${g.description}`);
     for (const d of g.params) {
       const range = d.options ? d.options.join("|") : [d.min !== undefined && `min ${d.min}`, d.max !== undefined && `max ${d.max}`].filter(Boolean).join(", ");
@@ -119,6 +121,37 @@ export function formatKinds(): string {
     }
   }
   return `${out.join("\n")}\n`;
+}
+
+/** The names of the ready-made kinds. */
+export function kindNames(): string[] {
+  return kinds().map((g) => g.kind);
+}
+
+/**
+ * A model as JSON: everything inspectModel found. The vertex, normal and index arrays of every primitive are left
+ * out unless `raw` (they are megabytes), and long lists are cut at `limit` entries with the totals in `truncated`.
+ */
+export function modelJson(info: ModelInfo, opts: { raw?: boolean; limit?: number } = {}): Record<string, unknown> {
+  const limit = opts.raw ? Infinity : Math.max(1, opts.limit ?? 200);
+  const truncated: Record<string, number> = {};
+  const cut = <T>(key: string, list: T[]): T[] => {
+    if (list.length <= limit) return list;
+    truncated[key] = list.length;
+    return list.slice(0, limit);
+  };
+  const primitives = cut("primitives", info.primitives).map((p) => {
+    const { indices, positions, normals, world, ...rest } = p;
+    return opts.raw ? { ...rest, world: Array.from(world), indices: Array.from(indices), positions: Array.from(positions), ...(normals ? { normals: Array.from(normals) } : {}) } : rest;
+  });
+  return {
+    ...info,
+    nodes: cut("nodes", info.nodes),
+    primitives,
+    materials: cut("materials", info.materials),
+    textures: cut("textures", info.textures),
+    ...(Object.keys(truncated).length ? { truncated } : {}),
+  };
 }
 
 /** The ready-made recipes (data/recipes) with the archetype each is checked against, as text. */

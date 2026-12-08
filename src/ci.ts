@@ -6,6 +6,8 @@ import { review, type ReviewResult } from "./review/review.js";
 import type { Severity } from "./review/types.js";
 import { loadScenarios, runScenarios, type ScenarioResult } from "./check/scenario.js";
 import { projectRootOf } from "./scan/scan.js";
+import { perf, type PerfBudget, type PerfResult } from "./check/perf.js";
+import { formatLoad, splitBudget, type LoadBudget } from "./check/load.js";
 
 export interface CiOptions {
   path: string;
@@ -26,6 +28,14 @@ export interface CiOptions {
   compare?: string;
   /** Also say what the change touches against this git ref (three_impact), e.g. origin/main. */
   impact?: string;
+  /**
+   * Also measure the check page (three_perf with the load) and fail over a limit: frame limits (frameMs, calls,
+   * triangles, textures, geometries, programs) and load limits (firstFrameMs, longTaskMs, blockingMs, shaderMs,
+   * loadKb, scriptKb, modelKb, textureKb, requests). Needs check.
+   */
+  budget?: PerfBudget & LoadBudget;
+  /** Seconds the budget run measures (default 3). */
+  budgetSeconds?: number;
 }
 
 export interface CiResult {
@@ -36,6 +46,8 @@ export interface CiResult {
   scenarios?: ScenarioResult[];
   compare?: CompareResult;
   impact?: ImpactResult;
+  /** With budget: the measured run. */
+  perf?: PerfResult;
   markdown: string;
 }
 
@@ -71,6 +83,30 @@ export async function ci(opts: CiOptions): Promise<CiResult> {
       }
     } catch (e) {
       reasons.push(`scenarios could not run: ${(e as Error).message}`);
+    }
+  }
+  let pf: PerfResult | undefined;
+  let pfError: string | undefined;
+  let loadUnjudged = false;
+  if (opts.budget) {
+    if (!opts.check) reasons.push("budget needs check (the page to measure)");
+    else {
+      try {
+        const { rest, load } = splitBudget(opts.budget);
+        const { target, entry, root, width, height, ignore } = opts.check;
+        pf = await perf({ target, ...(entry ? { entry } : {}), ...(root ? { root } : {}), ...(width ? { width } : {}), ...(height ? { height } : {}), ...(ignore ? { ignore } : {}), seconds: opts.budgetSeconds ?? 3, budget: rest as PerfBudget, loadBudget: load, load: true, save: false });
+        const over = [...pf.budgets, ...(pf.loadBudgets ?? [])].filter((b) => !b.ok);
+        if (over.length) reasons.push(`over budget: ${over.map((b) => `${b.metric} ${b.actual ?? "not reached"} (limit ${b.limit})`).join(", ")}`);
+        else if (!pf.frames) reasons.push("budget: no animation frame ran, so nothing was measured");
+        else if (Object.keys(load).length && !pf.load) {
+          // perf calls that over budget too: a limit that could not be judged is not a pass
+          loadUnjudged = true;
+          reasons.push(`budget: the load could not be read from the page, so the load limits (${Object.keys(load).join(", ")}) were not judged`);
+        } else if (pf.verdict === "over budget") reasons.push("budget: perf reports over budget");
+      } catch (e) {
+        pfError = (e as Error).message.split("\n")[0];
+        reasons.push(`budget could not be measured: ${pfError}`);
+      }
     }
   }
   let cmp: CompareResult | undefined;
@@ -116,6 +152,17 @@ export async function ci(opts: CiOptions): Promise<CiResult> {
       for (const cl of s.claims.filter((x) => !x.ok)) lines.push(`  - ${cl.text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|")}: ${cl.message}`);
     }
   }
+  if (opts.budget && opts.check) {
+    lines.push("", "### Budget");
+    if (!pf) lines.push(`Not measured: ${pfError ?? "the page did not run"}`);
+    else {
+      lines.push(`Frame p95 ${pf.frame.p95} ms, ${pf.calls.max} draw calls, ${pf.triangles.max} triangles, ${pf.programs} programs, ${pf.textures} textures (${pf.frames} frames).`);
+      for (const b of pf.budgets) lines.push(`- ${b.ok ? "✔" : "✖"} \`${b.metric}\` ${b.actual} (limit ${b.limit})`);
+      for (const b of pf.loadBudgets ?? []) lines.push(`- ${b.ok ? "✔" : "✖"} \`${b.metric}\` ${b.actual ?? "not reached"} (limit ${b.limit})`);
+      if (pf.load) lines.push("```text", ...formatLoad(pf.load), "```");
+      else if (loadUnjudged) lines.push("- ✖ load limits not judged: the load could not be read from the page");
+    }
+  }
   if (opts.compare) {
     lines.push("", `### Three release compare (${opts.compare})`);
     if (!cmp) lines.push("The comparison could not run.");
@@ -133,5 +180,5 @@ export async function ci(opts: CiOptions): Promise<CiResult> {
     else lines.push("```text", formatImpact(imp), "```");
   }
   lines.push("", "<sub>Made by [Threesmith](https://github.com/laaielichter/Threesmith)</sub>");
-  return { ok, reasons, review: r, ...(c ? { check: c } : {}), ...(scenarios ? { scenarios } : {}), ...(cmp ? { compare: cmp } : {}), ...(imp ? { impact: imp } : {}), markdown: lines.join("\n") };
+  return { ok, reasons, review: r, ...(c ? { check: c } : {}), ...(scenarios ? { scenarios } : {}), ...(cmp ? { compare: cmp } : {}), ...(imp ? { impact: imp } : {}), ...(pf ? { perf: pf } : {}), markdown: lines.join("\n") };
 }

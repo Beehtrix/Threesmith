@@ -52,7 +52,7 @@ pre.cfg { background: #070b10; color: #d6dee6; border: 1px solid var(--line); bo
 <section><div class="wrap stack">
   <div class="card client" id="claude-code">
     <h3>Claude Code: the plugin (recommended)</h3>
-    <p>The MCP server plus hooks (each edited three.js file is reviewed, broken asset paths named, errors in command output explained), 12 skills and 3 subagents.</p>
+    <p>The MCP server plus hooks (each edited three.js file is reviewed, broken asset paths named, errors in command output explained), 13 skills and 3 subagents.</p>
     <pre class="cfg">/plugin marketplace add laaielichter/Threesmith
 /plugin install threesmith@threesmith</pre>
     <p>MCP server only: <code>claude mcp add threesmith -- npx -y threesmith mcp</code>. Hooks off: <code>THREESMITH_HOOKS=0</code>.</p>
@@ -97,19 +97,22 @@ pre.cfg { background: #070b10; color: #d6dee6; border: 1px solid var(--line); bo
         <tr><td><code>--tier cheap</code> | <code>premium</code></td><td><code>THREESMITH_TIER</code></td><td>cheap (default): short, capped output and numbered steps for small models; premium: full detail</td></tr>
         <tr><td><code>--tools core,run</code></td><td><code>THREESMITH_TOOLS</code></td><td>load only these sets (<code>core</code>, <code>run</code>, <code>live</code>, <code>build</code>, <code>model</code>, <code>all</code>) or single tools</td></tr>
         <tr><td><code>--read-only</code></td><td><code>THREESMITH_READ_ONLY=1</code></td><td>leave out tools that always write, refuse write options; dry runs still work</td></tr>
+        <tr><td><code>--lean</code></td><td><code>THREESMITH_LEAN=1</code></td><td>two tools instead of all: <code>three</code> runs any tool by name, <code>three_help</code> gives its parameters; a much smaller tool list</td></tr>
         <tr><td><code>--project &lt;dir&gt;</code></td><td><code>THREESMITH_PROJECT</code></td><td>the folder tools use when no path is given</td></tr>
         <tr><td>—</td><td><code>THREESMITH_PROTECT</code></td><td>folders no write may touch (also <code>"protect"</code> in <code>threesmith.json</code>)</td></tr>
+        <tr><td>—</td><td><code>THREESMITH_PAGE_TIMEOUT_MS</code></td><td>time limit of one page call (default 30000); a page that never answers is reported as <code>page-hung</code></td></tr>
+        <tr><td>—</td><td><code>THREESMITH_PAGE_DEADLINE_MS</code></td><td>deadline of a whole page run (default 300000), after which Chromium is closed</td></tr>
         <tr><td>—</td><td><code>THREESMITH_LEARN=0</code></td><td>no local learning (false-alarm feedback, kept lessons, the counters <code>three_dream</code> reads)</td></tr>
       </tbody>
     </table></div>
   </div>
   <div class="card client" id="browser">
     <h3>Browser tools</h3>
-    <p>The tools that open the page (<code>three_check</code>, <code>three_inspect</code>, <code>three_look</code>, <code>three_capture</code>, <code>three_play</code>, <code>three_perf</code>, <code>three_leaks</code>, <code>three_compare</code>, <code>three_session</code>, <code>three_tune</code>, <code>three_animation</code>, <code>three_build</code>) need <code>playwright-core</code> and a Chromium:</p>
+    <p>The tools that open the page (<code>three_check</code>, <code>three_inspect</code>, <code>three_look</code>, <code>three_layout</code>, <code>three_capture</code>, <code>three_play</code>, <code>three_scenario</code>, <code>three_perf</code>, <code>three_device</code>, <code>three_leaks</code>, <code>three_compare</code>, <code>three_session</code>, <code>three_page</code>, <code>three_tune</code>, <code>three_animation</code>, <code>three_build</code>) need <code>playwright-core</code> and a Chromium, and so do <code>three_check</code> with <code>shaders</code>, <code>three_model_view</code> with <code>render</code> and WebP textures in <code>three_gltf</code>:</p>
     <pre class="cfg">npm i -D playwright-core
 npx playwright-core install chromium
 npx threesmith doctor --env     # what is missing</pre>
-    <p>Or set <code>THREESMITH_CHROMIUM</code> to a Chromium binary. Everything else works without a browser.</p>
+    <p>Or set <code>THREESMITH_CHROMIUM</code> to a Chromium binary. Everything else works without a browser. KTX2 textures in <code>gltf optimize</code> need <code>toktx</code> or <code>basisu</code> on the PATH; without them the KTX2 step is skipped and the answer says so.</p>
     <p>To work on your real GPU, start your own Chrome with remote debugging and attach to it: <code>three_session</code> op start with <code>cdp</code> and <code>match</code> (part of the tab's URL). Chrome 136 and later need a separate profile for this:</p>
     <pre class="cfg">chrome --remote-debugging-port=9222 --user-data-dir=/tmp/threesmith-chrome http://localhost:5173
 # then, from the agent: three_session { "op": "start", "cdp": "http://127.0.0.1:9222", "match": "localhost:5173" }</pre>

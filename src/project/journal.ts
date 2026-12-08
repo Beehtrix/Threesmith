@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { recordUndone } from "../dream/signals.js";
 import { assertWritable } from "./protect.js";
 
@@ -95,6 +95,46 @@ function previous(full: string): { existed: boolean; data?: Buffer; notKept?: bo
   }
 }
 
+/**
+ * A path inside the project by its name can still leave it through a symbolic link (a linked folder, or the file
+ * itself being a link): the place the write would really land must be inside the real project folder.
+ */
+export function assertInsideReal(root: string, full: string, shown: string): void {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return; // the project folder is not there yet: nothing in it can be a link
+  }
+  // the deepest part of the path that exists decides where the rest is created
+  let at = full;
+  let rest = "";
+  for (;;) {
+    try {
+      const real = realpathSync(at);
+      const target = rest ? join(real, rest) : real;
+      const r = relative(realRoot, target);
+      if (r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r)) throw new Error(`${shown} leads outside the project ${root} through a symbolic link (to ${real}); nothing was written.`);
+      return;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+      // a link whose target does not exist would be created by the write, wherever it points
+      let dangling = false;
+      try {
+        dangling = lstatSync(at).isSymbolicLink();
+      } catch {
+        dangling = false;
+      }
+      if (dangling) throw new Error(`${shown} is a symbolic link to a file that does not exist; writing would create it outside Threesmith's view. Nothing was written.`);
+      const up = dirname(at);
+      if (up === at) return;
+      rest = rest ? join(basename(at), rest) : basename(at);
+      at = up;
+    }
+  }
+}
+
 /** One call's writes. Every write goes through `write`; `commit` stores the entry when something was written. */
 export class JournalWriter {
   private readonly root: string;
@@ -113,6 +153,7 @@ export class JournalWriter {
   write(file: string, data: string | Uint8Array): void {
     const full = resolve(this.root, file);
     if (rel(this.root, full).startsWith("..")) throw new Error(`${file} is outside the project ${this.root}; nothing was written.`);
+    assertInsideReal(this.root, full, file);
     assertWritable(this.root, full);
     const key = rel(this.root, full);
     if (!this.before.has(key)) {
@@ -202,6 +243,7 @@ export function undoJournal(root: string, opts: { steps?: number; force?: boolea
         return;
       }
       try {
+        assertInsideReal(base, full, f.file);
         assertWritable(base, full);
         if (f.existed) {
           writeFileSync(full, readFileSync(join(dir, "files", String(n))));

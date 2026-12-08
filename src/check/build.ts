@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib";
 import { check as realCheck, formatCheck, type CheckOptions, type CheckResult, type IssueKind } from "./check.js";
 import { stripComments } from "../review/source.js";
 import { round } from "./util.js";
+import { formatImportCost, importCost, threeParts, type BundledPart, type CostIssueKind, type ImportCost } from "./bundle-cost.js";
 
 /**
  * Builds the project the way it ships (npm run build), then checks what came out: one copy of three, every asset the
@@ -46,7 +47,7 @@ export interface BuildCheckOptions {
   checkPage?: typeof realCheck;
 }
 
-export type BuildIssueKind = "no-build-script" | "build-failed" | "no-output" | "three-duplicate" | "asset-missing" | "asset-case" | "case-conflict" | "absolute-url" | "decoder-missing" | IssueKind;
+export type BuildIssueKind = "no-build-script" | "build-failed" | "no-output" | "three-duplicate" | "asset-missing" | "asset-case" | "case-conflict" | "absolute-url" | "decoder-missing" | IssueKind | CostIssueKind;
 
 export interface BuildIssue {
   kind: BuildIssueKind;
@@ -83,7 +84,11 @@ export interface BuildResult {
     chunks: { file: string; kb: number; gzipKb: number }[];
     /** Bytes of three in the output, from the source maps (when the build wrote them). */
     kb?: number;
+    /** The same bytes per part of three (core, each build, each addon), the largest first. */
+    parts?: BundledPart[];
   };
+  /** What the source imports from three and what it costs (bundle-cost.ts). */
+  imports?: ImportCost;
   assets: { referenced: number; missing: number };
   issues: BuildIssue[];
   check?: CheckResult;
@@ -263,6 +268,7 @@ export function analyzeOutput(project: string, outDir: string, base: string): Pi
   const copies: ThreeCopy[] = [];
   const chunks: BuildResult["three"]["chunks"] = [];
   let threeBytes: number | undefined;
+  const threeSources = new Map<string, number>();
   const scripts = files.filter((f) => /\.(m?js|cjs)$/.test(f));
   const texts = new Map<string, string>();
   for (const f of scripts) {
@@ -286,7 +292,11 @@ export function analyzeOutput(project: string, outDir: string, base: string): Pi
     if (exact.has(mapFile)) {
       try {
         const map = JSON.parse(readFileSync(join(root, mapFile), "utf8")) as { sources: string[]; mappings: string };
-        for (const [source, n] of bytesPerSource(text, map)) if (/node_modules\/three\//.test(source)) threeBytes = (threeBytes ?? 0) + n;
+        for (const [source, n] of bytesPerSource(text, map)) {
+          if (!/node_modules\/three\//.test(source)) continue;
+          threeBytes = (threeBytes ?? 0) + n;
+          threeSources.set(source, (threeSources.get(source) ?? 0) + n);
+        }
       } catch {
         // an unreadable map: no exact size
       }
@@ -412,7 +422,7 @@ export function analyzeOutput(project: string, outDir: string, base: string): Pi
   return {
     files: files.length,
     kb: round(bytes / 1024, 1),
-    three: { copies, revisions, chunks, ...(threeBytes !== undefined ? { kb: round(threeBytes / 1024, 1) } : {}) },
+    three: { copies, revisions, chunks, ...(threeBytes !== undefined ? { kb: round(threeBytes / 1024, 1), parts: threeParts(threeSources) } : {}) },
     assets: { referenced, missing },
     issues,
   };
@@ -453,6 +463,12 @@ export async function buildCheck(opts: BuildCheckOptions): Promise<BuildResult> 
   }
   result.outDir = posixPath(outDir);
   Object.assign(result, analyzeOutput(project, outDir, base));
+  try {
+    result.imports = importCost(project);
+    result.issues.push(...result.imports.issues);
+  } catch {
+    // the source could not be read: the output checks stand on their own
+  }
   const outAbs = resolve(project, outDir);
   if (opts.check !== false) {
     if (!existsSync(join(outAbs, "index.html"))) {
@@ -495,6 +511,7 @@ export function formatBuild(r: BuildResult): string {
       : "no three copy found in the scripts";
     out.push(`output ${r.outDir}: ${r.files} files, ${r.kb} KB, base "${r.base}" · ${three}`);
     out.push(`assets: ${r.assets.referenced} referenced, ${r.assets.missing} missing`);
+    if (r.imports) out.push(...formatImportCost(r.imports, r.three.parts));
   }
   for (const i of r.issues) {
     out.push(`${i.severity === "error" ? "✖" : "▲"} [${i.kind}]${i.at ? ` ${i.at}` : ""} ${i.message}`);

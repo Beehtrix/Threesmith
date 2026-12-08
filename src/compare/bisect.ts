@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { assertPageFolder } from "../check/page.js";
 import { join } from "node:path";
 import { play } from "../check/play.js";
 import { annotator, capture, compareCaptures, type Capture, type Change, type CompareOptions } from "./compare.js";
@@ -63,6 +64,7 @@ export async function rangeReleases(range: string, folder: string): Promise<Rele
 
 export async function bisect(opts: BisectOptions): Promise<BisectResult> {
   const folder = /^https?:\/\//.test(opts.target) ? process.cwd() : opts.target;
+  assertPageFolder(opts.target);
   const releases = await rangeReleases(opts.range, folder);
   const mode: BisectResult["mode"] = opts.expect?.length ? "claims" : (opts.until ?? "change");
   const dir = join(opts.stateDir ?? join(folder, ".threesmith"), "compare");

@@ -1,3 +1,4 @@
+import { levenshtein } from "../api/lookup.js";
 import { withoutPlaceholders } from "./anonymize.js";
 import { bundledLessons } from "./library.js";
 import type { Lesson, LessonStats, LessonTopic, LocalData } from "./types.js";
@@ -148,4 +149,33 @@ export function lessonsForRule(rule: string, options: Omit<SearchOptions, "topic
 export function findLesson(id: string, local?: LocalData): LessonHit | undefined {
   const found = allLessons(local).find((l) => l.lesson.id === id.trim());
   return found && { ...found, score: 1, ...statsOf(found.lesson.id, local) };
+}
+
+/** Closest lesson ids for a misspelled id or an id given without its topic prefix (at most 3). */
+export function suggestLessonIds(id: string, local?: LocalData): string[] {
+  const want = id.trim().toLowerCase();
+  if (!want) return [];
+  const matches: Array<{ id: string; score: number }> = [];
+  for (const { lesson } of allLessons(local)) {
+    const full = lesson.id.toLowerCase();
+    const slash = full.indexOf("/");
+    const slug = slash >= 0 ? full.slice(slash + 1) : full;
+    if (slug === want) {
+      matches.push({ id: lesson.id, score: 0 });
+      continue;
+    }
+    const dFull = levenshtein(want, full, 4);
+    if (dFull <= 3 && dFull < want.length) {
+      matches.push({ id: lesson.id, score: dFull });
+      continue;
+    }
+    if (want.length >= 5 && !want.includes("/")) {
+      const dSlug = levenshtein(want, slug, 3);
+      if (dSlug <= 2 || (want.length >= 6 && dSlug <= 3)) {
+        matches.push({ id: lesson.id, score: dSlug + 0.5 });
+      }
+    }
+  }
+  matches.sort((a, b) => a.score - b.score || a.id.length - b.id.length || a.id.localeCompare(b.id));
+  return matches.slice(0, 3).map((m) => m.id);
 }

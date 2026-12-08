@@ -3,6 +3,7 @@ import type { Issue } from "./check.js";
 import type { PageOptions } from "./page.js";
 import { openRunPage, runSteps } from "./play.js";
 import type { PlayStep } from "./steps.js";
+import { formatOverdraw, judgeOverdraw, overdrawEval, overdrawVerdicts, type OverdrawReport } from "./overdraw.js";
 
 /**
  * The frame as text, for agents that cannot see pictures (and for those that can, as numbers): how light or dark the
@@ -79,6 +80,8 @@ export interface LookResult {
   issues: Issue[];
   /** With annotate: the frame with boxes and names, PNG. */
   image?: Buffer;
+  /** With overdraw: layers per pixel and the objects that fill the most (overdraw.ts). */
+  overdraw?: OverdrawReport;
 }
 
 export interface LookOptions extends PageOptions {
@@ -93,6 +96,47 @@ export interface LookOptions extends PageOptions {
   maxObjects?: number;
   /** Also return the frame with a numbered box and the name of each visible object drawn on it. */
   annotate?: boolean;
+  /** Also measure overdraw with an additive pass: true, or the N of "share of the frame above N layers" (default 4). */
+  overdraw?: boolean | number;
+}
+
+/**
+ * In-page JS (inside an evaluate, with `scene` in scope): the objects as a person would name them. Defines `drawables`
+ * (every shown mesh, point cloud, line and sprite), `list` (units { node, name, meshes, size }, the largest first, at most
+ * maxObjects, names made unique with " #2"), `skippedUnits`, `isDrawable`, `shown` and `pathOf`. Shared by three_look
+ * and three_layout, so both name the same objects the same way.
+ */
+export function unitsJs(maxObjects: number): string {
+  return `  const isDrawable = (o) => o.isMesh || o.isPoints || o.isLine || o.isSprite;
+  const shown = (o) => { let x = o; while (x) { if (!x.visible) return false; x = x.parent; } return true; };
+  const pathOf = (o) => { const p = []; let x = o; while (x && x !== scene) { p.unshift(x.name || x.type); x = x.parent; } return p.join(' > '); };
+  // units: whole objects, as a person would name them. From the top of the scene down, the first named object that
+  // does not hold everything drawn (so a loaded model counts as one, and a "World" group around it all does not);
+  // with nothing named on the way, the nearest named object, else the drawable itself
+  const drawables = [];
+  scene.traverse((o) => { if (isDrawable(o) && shown(o)) drawables.push(o); });
+  const counts = new Map();
+  for (const d of drawables) { let x = d; while (x && x !== scene) { counts.set(x, (counts.get(x) || 0) + 1); x = x.parent; } }
+  const limit = Math.max(1, drawables.length - 1);
+  const units = new Map();
+  for (const o of drawables) {
+    const chain = []; let x = o; while (x && x !== scene) { chain.unshift(x); x = x.parent; }
+    let u = chain.find((n) => n.name && counts.get(n) <= limit);
+    if (!u) { u = o; for (let i = chain.length - 1; i >= 0; i--) if (chain[i].name) { u = chain[i]; break; } }
+    const key = u.uuid;
+    if (!units.has(key)) units.set(key, { node: u, name: u.name || pathOf(u), meshes: [] });
+    units.get(key).meshes.push(o);
+  }
+  const radius = (m) => { const geo = m.geometry; if (!geo) return 1; if (!geo.boundingSphere && geo.computeBoundingSphere) geo.computeBoundingSphere(); const e = m.matrixWorld.elements; const s = Math.max(Math.hypot(e[0], e[1], e[2]), Math.hypot(e[4], e[5], e[6]), Math.hypot(e[8], e[9], e[10])); return ((geo.boundingSphere && geo.boundingSphere.radius) || 0) * s; };
+  let list = [...units.values()];
+  list.forEach((u) => { u.size = Math.max(...u.meshes.map(radius)); });
+  list.sort((a, b) => b.size - a.size);
+  const skippedUnits = Math.max(0, list.length - ${maxObjects});
+  list = list.slice(0, ${maxObjects});
+  // names must tell objects apart
+  const seenNames = new Map();
+  for (const u of list) { const n = seenNames.get(u.name) || 0; seenNames.set(u.name, n + 1); if (n) u.name = u.name + ' #' + (n + 1); }
+`;
 }
 
 /** In the page: measure the frame. Plain JS, no three import; uses the renderer, scene and camera last rendered. */
@@ -119,35 +163,8 @@ export function lookEval(size: number, maxObjects: number): string {
   const grab = () => { renderer.render(scene, camera); g.clearRect(0, 0, W, H); g.drawImage(canvas, 0, 0, W, H); return g.getImageData(0, 0, W, H).data; };
   const N = W * H;
   const differ = (a, b) => { const m = new Uint8Array(N); for (let i = 0, o = 0; i < N; i++, o += 4) { if (Math.abs(a[o] - b[o]) + Math.abs(a[o + 1] - b[o + 1]) + Math.abs(a[o + 2] - b[o + 2]) + Math.abs(a[o + 3] - b[o + 3]) > 6) m[i] = 1; } return m; };
-  const isDrawable = (o) => o.isMesh || o.isPoints || o.isLine || o.isSprite;
-  const shown = (o) => { let x = o; while (x) { if (!x.visible) return false; x = x.parent; } return true; };
-  const pathOf = (o) => { const p = []; let x = o; while (x && x !== scene) { p.unshift(x.name || x.type); x = x.parent; } return p.join(' > '); };
-  // units: whole objects, as a person would name them. From the top of the scene down, the first named object that
-  // does not hold everything drawn (so a loaded model counts as one, and a "World" group around it all does not);
-  // with nothing named on the way, the nearest named object, else the drawable itself
-  const drawables = [];
-  scene.traverse((o) => { if (isDrawable(o) && shown(o)) drawables.push(o); });
-  const counts = new Map();
-  for (const d of drawables) { let x = d; while (x && x !== scene) { counts.set(x, (counts.get(x) || 0) + 1); x = x.parent; } }
-  const limit = Math.max(1, drawables.length - 1);
-  const units = new Map();
-  for (const o of drawables) {
-    const chain = []; let x = o; while (x && x !== scene) { chain.unshift(x); x = x.parent; }
-    let u = chain.find((n) => n.name && counts.get(n) <= limit);
-    if (!u) { u = o; for (let i = chain.length - 1; i >= 0; i--) if (chain[i].name) { u = chain[i]; break; } }
-    const key = u.uuid;
-    if (!units.has(key)) units.set(key, { node: u, name: u.name || pathOf(u), meshes: [] });
-    units.get(key).meshes.push(o);
-  }
-  const radius = (m) => { const geo = m.geometry; if (!geo) return 1; if (!geo.boundingSphere && geo.computeBoundingSphere) geo.computeBoundingSphere(); const e = m.matrixWorld.elements; const s = Math.max(Math.hypot(e[0], e[1], e[2]), Math.hypot(e[4], e[5], e[6]), Math.hypot(e[8], e[9], e[10])); return ((geo.boundingSphere && geo.boundingSphere.radius) || 0) * s; };
-  let list = [...units.values()];
-  list.forEach((u) => { u.size = Math.max(...u.meshes.map(radius)); });
-  list.sort((a, b) => b.size - a.size);
-  out.skipped = Math.max(0, list.length - ${maxObjects});
-  list = list.slice(0, ${maxObjects});
-  // names must tell objects apart
-  const seenNames = new Map();
-  for (const u of list) { const n = seenNames.get(u.name) || 0; seenNames.set(u.name, n + 1); if (n) u.name = u.name + ' #' + (n + 1); }
+${unitsJs(maxObjects)}
+  out.skipped = skippedUnits;
   const vis = new Map(drawables.map((d) => [d, d.visible]));
   const casts = new Map(drawables.map((d) => [d, d.castShadow]));
   const setAll = (on) => drawables.forEach((d) => { d.visible = on; });
@@ -315,6 +332,8 @@ async function annotate(page: import("playwright-core").Page, r: LookReport): Pr
   return url ? Buffer.from(url.replace(/^data:image\/png;base64,/, ""), "base64") : undefined;
 }
 
+const isOverdrawClaim = (c: string): boolean => /^\s*overdraw\b/i.test(c);
+
 /** Opens the page headless, lets it run, and measures the frame. */
 export async function look(opts: LookOptions): Promise<LookResult> {
   const size = Math.max(64, Math.min(320, Math.round(opts.size ?? 160)));
@@ -322,23 +341,29 @@ export async function look(opts: LookOptions): Promise<LookResult> {
   try {
     let report: LookReport = { found: false, objects: [], skipped: 0, why: "the page did not load" };
     let image: Buffer | undefined;
+    let overdraw: OverdrawReport | undefined;
+    const wantOverdraw = (opts.overdraw !== undefined && opts.overdraw !== false) || (opts.expect ?? []).some(isOverdrawClaim);
     if (o.loaded) {
       await settle(o.page, opts.wait ?? 1500);
       if (opts.steps?.length) await runSteps(o, opts.steps);
       await settle(o.page, 50);
       report = (await o.page.evaluate(lookEval(size, Math.max(1, Math.min(80, opts.maxObjects ?? 40))))) as LookReport;
       if (opts.annotate && report.found) image = await annotate(o.page, report);
+      if (wantOverdraw && report.found) {
+        const n = typeof opts.overdraw === "number" ? Math.max(1, Math.min(254, Math.round(opts.overdraw))) : 4;
+        overdraw = (await o.page.evaluate(overdrawEval(n, Math.max(1, Math.min(80, opts.maxObjects ?? 40))))) as OverdrawReport;
+      }
     }
-    const v = verdicts(report);
-    const claims = judge(report, opts.expect ?? []);
+    const v: LookVerdict[] = [...verdicts(report), ...(overdraw ? overdrawVerdicts(overdraw) : [])];
+    const claims = (opts.expect ?? []).map((c) => (isOverdrawClaim(c) ? judgeOverdraw(overdraw, c) : judge(report, [c])[0]!));
     const errors = o.issues.filter((i) => i.severity === "error");
-    return { ok: report.found && !v.some((x) => x.severity === "error") && claims.every((c) => c.ok) && !errors.length, url: o.url, report, verdicts: v, claims, issues: o.issues, ...(image ? { image } : {}) };
+    return { ok: report.found && !v.some((x) => x.severity === "error") && claims.every((c) => c.ok) && !errors.length, url: o.url, report, verdicts: v, claims, issues: o.issues, ...(image ? { image } : {}), ...(overdraw ? { overdraw } : {}) };
   } finally {
     await o.close();
   }
 }
 
-export function formatLook(r: Pick<LookResult, "report" | "verdicts" | "claims"> & { issues?: Issue[] }, opts: { maxObjects?: number } = {}): string {
+export function formatLook(r: Pick<LookResult, "report" | "verdicts" | "claims"> & { issues?: Issue[]; overdraw?: OverdrawReport }, opts: { maxObjects?: number } = {}): string {
   const out: string[] = [];
   const f = r.report.frame;
   if (f) {
@@ -360,6 +385,7 @@ export function formatLook(r: Pick<LookResult, "report" | "verdicts" | "claims">
     );
   }
   if (objs.length > cap) out.push(`  +${objs.length - cap} more`);
+  if (r.overdraw) out.push(...formatOverdraw(r.overdraw));
   for (const v of r.verdicts) out.push(`${v.severity === "error" ? "✖" : v.severity === "warn" ? "▲" : "·"} [${v.kind}] ${v.message}`);
   if (!r.verdicts.length && f) out.push("No problems with the frame found.");
   if (r.claims.length) {

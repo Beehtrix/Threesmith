@@ -1,0 +1,16 @@
+{
+  "root": "../..",
+  "allow": ["Drone"],
+  "expect": [
+    "Car on Road",
+    "Crate on Table",
+    "Lamp post near Bench within 2",
+    "Lamp post not intersecting Bench",
+    "Robot faces camera",
+    "Robot lit",
+    "Tree height 4..30",
+    "Car real size",
+    "Bench left of Car",
+    "count Wheel == 4"
+  ]
+}

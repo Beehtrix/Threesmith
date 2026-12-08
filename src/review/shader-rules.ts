@@ -15,10 +15,13 @@ import type { Ctx, Report, Rule } from "./types.js";
 /** Names the file declares as `{ value }` uniform objects inside a `uniforms: { ... }` block. */
 function declaredUniforms(text: string): Set<string> {
   const names = new Set<string>();
+  let done = -1;
   for (const m of text.matchAll(/\buniforms\s*:\s*\{/g)) {
     const open = (m.index ?? 0) + m[0].length - 1;
+    if (open < done) continue; // inside the block just read
     const close = closeOf(text, open);
     if (close < 0) continue;
+    done = close;
     for (const e of splitTop(text.slice(open + 1, close))) {
       const kv = /^\s*(['"]?)([\w$]+)\1\s*:\s*(?:\{\s*value\b|new\s+(?:[\w$]+\.)?Uniform\s*\()/.exec(e.text);
       if (kv) names.add(kv[2] as string);

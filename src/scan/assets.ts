@@ -1,6 +1,7 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type { SourceFile } from "../review/source.js";
+import { jsonText, modelProblem } from "../model/gltf.js";
 
 /**
  * The assets a three.js project loads, checked from the files alone: every model, texture, environment map, sound,
@@ -33,7 +34,7 @@ export interface AssetRef {
 
 export interface AssetProblem {
   severity: "error" | "warn" | "info";
-  kind: "missing" | "case" | "decoder-folder" | "decoder-setup" | "large-texture" | "large-model" | "unused";
+  kind: "missing" | "case" | "decoder-folder" | "decoder-setup" | "large-texture" | "large-model" | "unused" | "broken-model";
   file?: string;
   line?: number;
   message: string;
@@ -136,16 +137,27 @@ export function gltfExtensionInfo(path: string): { used: string[]; required: str
       if (head.length < 20 || head.readUInt32LE(0) !== 0x46546c67) return undefined;
       const len = head.readUInt32LE(12);
       if (head.readUInt32LE(16) !== 0x4e4f534a || len > 64 * 1024 * 1024) return undefined;
-      json = readHead(path, 20 + len).subarray(20).toString("utf8");
+      json = jsonText(readHead(path, 20 + len).subarray(20));
     } else {
       if (statSync(path).size > 64 * 1024 * 1024) return undefined;
-      json = readHead(path, statSync(path).size).toString("utf8");
+      json = jsonText(readHead(path, statSync(path).size));
     }
     const data = JSON.parse(json) as { extensionsUsed?: unknown; extensionsRequired?: unknown };
     const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
     return { used: strings(data.extensionsUsed), required: strings(data.extensionsRequired) };
   } catch {
     return undefined;
+  }
+}
+
+/** What is wrong with a model file at first sight (header, length, JSON), or undefined. Reads files up to 256 MB. */
+function brokenModel(full: string, name: string, bytes: number): string | undefined {
+  if (bytes === 0) return "the file is empty (0 bytes)";
+  if (bytes > 256 * 1024 * 1024) return undefined;
+  try {
+    return modelProblem(readFileSync(full), name)?.message;
+  } catch {
+    return undefined; // unreadable: the missing/case checks speak about that
   }
 }
 
@@ -354,6 +366,16 @@ export function checkAssets(root: string, files: SourceFile[], opts: { allText?:
       const exts = gltfExtensions(full);
       if (exts) info.extensions = exts;
       const used = referenced.has(a) || refNames.has(basename(a).toLowerCase());
+      // a model the code loads: an empty file, a cut-off GLB or JSON that is no glTF fails in the loader, not on disk
+      const broken = used ? brokenModel(full, a, bytes) : undefined;
+      if (broken)
+        problems.push({
+          severity: "error",
+          kind: "broken-model",
+          file: a,
+          message: `${a} is broken: ${broken}.`,
+          fix: "Export or download the model again (a 0-byte or cut-off file is usually an unfinished copy or a Git LFS pointer); threesmith gltf validate <file> says more.",
+        });
       for (const e of exts ?? []) {
         const need = GLTF_NEEDS[e];
         if (need && used && !need.done.test(all))

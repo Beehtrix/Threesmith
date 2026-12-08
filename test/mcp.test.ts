@@ -145,6 +145,18 @@ describe("lessons over mcp", () => {
     expect(textOf(v)).toContain("helped 1");
     const x = await c.callTool({ name: "three_explain", arguments: { message: "THREE.WebGLRenderer: Context Lost." } });
     expect(textOf(x)).toContain("lesson ");
+
+    const typoId = await c.callTool({ name: "three_lessons", arguments: { id: "rendering/opacity-needs-transparen" } });
+    expect(typoId.isError).toBe(true);
+    expect(textOf(typoId)).toBe("no lesson rendering/opacity-needs-transparen. Did you mean rendering/opacity-needs-transparent?");
+
+    const noTopicId = await c.callTool({ name: "three_lessons", arguments: { id: "opacity-needs-transparent" } });
+    expect(noTopicId.isError).toBe(true);
+    expect(textOf(noTopicId)).toBe("no lesson opacity-needs-transparent. Did you mean rendering/opacity-needs-transparent?");
+
+    const unknownId = await c.callTool({ name: "three_lessons", arguments: { id: "zzz" } });
+    expect(unknownId.isError).toBe(true);
+    expect(textOf(unknownId)).toBe("no lesson zzz; three_lessons with query lists them.");
   });
 });
 

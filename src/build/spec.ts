@@ -49,18 +49,26 @@ function checkKeys(node: Obj, allowed: string[], path: string): void {
   }
 }
 
+/** No number in a model is larger than this: sizes are metres, and past float32 a .glb holds Infinity. */
+export const MAX_SPEC_NUMBER = 1e6;
+
+function sane(v: number, path: string): number {
+  if (!Number.isFinite(v)) throw new BuildError(`${path}: not a finite number`);
+  if (Math.abs(v) > MAX_SPEC_NUMBER) throw new BuildError(`${path}: ${v} is out of range (a model is measured in metres; at most ${MAX_SPEC_NUMBER.toLocaleString("en-US")})`);
+  return v;
+}
+
 /** A number or an arithmetic expression such as "$width / 2". */
 function num(v: unknown, scope: Scope, path: string): number {
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) throw new BuildError(`${path}: not a finite number`);
-    return v;
-  }
+  if (typeof v === "number") return sane(v, path);
   if (typeof v === "string") {
+    let value: number;
     try {
-      return evaluate(v, scope);
+      value = evaluate(v, scope);
     } catch (error) {
       throw new BuildError(`${path}: ${(error as Error).message}`);
     }
+    return sane(value, path);
   }
   throw new BuildError(`${path}: expected a number or an expression, got ${JSON.stringify(v)}`);
 }

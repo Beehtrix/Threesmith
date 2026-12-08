@@ -5,6 +5,7 @@ import { advance, settle } from "./clock.js";
 import type { Issue } from "./check.js";
 import { diff } from "./diff.js";
 import type { PageOptions } from "./page.js";
+import { assertFileName, assertNoLinks, insideDir } from "../project/names.js";
 import { openRunPage, runSteps } from "./play.js";
 import { decodePng, encodePng, type Image } from "./png.js";
 import type { PlayStep } from "./steps.js";
@@ -89,18 +90,31 @@ export function contactSheet(images: Image[], thumb = 200): Image {
   return { width: W, height: H, data };
 }
 
+/** The folder name of a capture: one plain name (never ".", ".." or a path), other characters become "-". */
+export function captureName(name: string | undefined): string {
+  if (name === undefined) return "capture";
+  assertFileName(name, "the capture name");
+  const safe = name.replace(/[^\w.-]+/g, "-").replace(/^\.+/, "");
+  if (!safe || /^[.-]*$/.test(safe)) throw new Error(`the capture name ${JSON.stringify(name)} has no letter or digit`);
+  return safe;
+}
+
 export async function capture(opts: CaptureOptions): Promise<CaptureResult> {
   const fps = Math.max(1, Math.min(60, Math.round(opts.fps ?? 30)));
   const seconds = Math.max(0.1, Math.min(20, opts.seconds ?? 2));
   const count = Math.max(2, Math.round(fps * seconds));
+  const name = captureName(opts.name);
   const o = await openRunPage({ ...opts, seed: opts.seed ?? 1, fixedDt: 1000 / fps });
-  const dir = join(o.stateDir, "capture", (opts.name ?? "capture").replace(/[^\w.-]+/g, "-"));
+  // the folder is emptied before the frames are written: it must be a folder of its own inside capture/
+  const dir = insideDir(join(o.stateDir, "capture"), "the capture folder", name);
   const images: Image[] = [];
   const files: string[] = [];
   try {
     if (o.loaded) {
       await settle(o.page, opts.wait ?? 500);
       if (opts.steps?.length) await runSteps(o, opts.steps);
+      // never through a link: a linked .threesmith or capture/ folder would make this delete outside the project
+      assertNoLinks(o.stateDir, dir, "the capture folder");
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true });
       const marked = (await o.page.evaluate("(() => { const r = window.__threesmith && window.__threesmith.renderer; const c = (r && r.domElement) || document.querySelector('canvas'); if (!c) return false; c.setAttribute('data-ts-capture', ''); return true; })()")) as boolean;

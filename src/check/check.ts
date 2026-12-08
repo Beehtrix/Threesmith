@@ -3,10 +3,12 @@ import { dirname, join } from "node:path";
 import { blankness, diff } from "./diff.js";
 import { decodePng, encodePng } from "./png.js";
 import type { Explanation } from "../explain/explain.js";
-import { openPage } from "./page.js";
+import { PageStuckError, openPage } from "./page.js";
+import { assertFileName, assertNoLinks, insideDir } from "../project/names.js";
 import { runStep } from "./steps.js";
 import { settle } from "./clock.js";
 import { formatIssues } from "./util.js";
+import { A11Y_INIT, a11yProbe, formatA11y, type A11yReport } from "./a11y.js";
 import { INSPECT_EVAL, INSPECT_INIT, MEMORY_EVAL, formatScene, type SceneReport } from "./inspect.js";
 
 export interface CheckOptions {
@@ -43,6 +45,13 @@ export interface CheckOptions {
   seed?: number;
   /** Deterministic clock: milliseconds per frame (default 1000/60). */
   fixedDt?: number;
+  /** Stops the run when it aborts (see PageOptions). */
+  signal?: AbortSignal;
+  /** Time limits of the run and of one page call, in ms (see PageOptions). */
+  deadlineMs?: number;
+  callTimeoutMs?: number;
+  /** Also check canvas accessibility on the page (label, reduced motion, keyboard); findings never fail the check. */
+  a11y?: boolean;
 }
 
 /** Things to do on the page before the screenshot, in order. */
@@ -84,7 +93,10 @@ export type IssueKind =
   | "scene"
   | "leak"
   | "load-failed"
-  | "webgpu-fallback";
+  | "webgpu-fallback"
+  | "page-hung"
+  | "page-crashed"
+  | "too-many-issues";
 
 export interface Issue {
   kind: IssueKind;
@@ -117,6 +129,8 @@ export interface CheckResult {
   screenshot?: string;
   scene?: SceneReport;
   baseline?: { name: string; status: "created" | "updated" | "match" | "diff" | "size" | "missing"; ratio?: number; diffImage?: string };
+  /** With a11y: the canvases, the motion measured and the accessibility findings (warn and info only). */
+  a11y?: A11yReport;
 }
 
 /**
@@ -187,7 +201,8 @@ export const INIT = `(() => {
 })();`;
 
 export async function check(opts: CheckOptions): Promise<CheckResult> {
-  const opened = await openPage({ ...opts, init: [INIT, INSPECT_INIT] });
+  if (opts.baseline !== undefined) assertFileName(opts.baseline, "the baseline name");
+  const opened = await openPage({ ...opts, init: [INIT, INSPECT_INIT, ...(opts.a11y ? [A11Y_INIT] : [])] });
   const { page, url, issues } = opened;
   const stateDir = opened.stateDir;
   const result: CheckResult = {
@@ -299,8 +314,8 @@ export async function check(opts: CheckOptions): Promise<CheckResult> {
     }
 
     if (opts.baseline) {
-      const dir = join(stateDir, "baselines");
-      const file = join(dir, `${opts.baseline}.png`);
+      const file = insideDir(join(stateDir, "baselines"), "the baseline", `${opts.baseline}.png`);
+      assertNoLinks(stateDir, file, "the baseline");
       const baseline: NonNullable<CheckResult["baseline"]> = { name: opts.baseline, status: "match" };
       result.baseline = baseline;
       let existing: Buffer | undefined;
@@ -322,7 +337,8 @@ export async function check(opts: CheckOptions): Promise<CheckResult> {
           issues.push({ kind: "baseline-size", severity: "error", message: `Screenshot is ${img.width}x${img.height}, baseline is ${expected.width}x${expected.height}.` });
         } else if (d.ratio > (opts.tolerance ?? 0.005)) {
           baseline.status = "diff";
-          const diffPath = join(stateDir, "diff", `${opts.baseline}.png`);
+          const diffPath = insideDir(join(stateDir, "diff"), "the baseline diff", `${opts.baseline}.png`);
+          assertNoLinks(stateDir, diffPath, "the baseline diff");
           mkdirSync(dirname(diffPath), { recursive: true });
           if (d.image) writeFileSync(diffPath, encodePng(d.image));
           baseline.diffImage = diffPath;
@@ -330,6 +346,30 @@ export async function check(opts: CheckOptions): Promise<CheckResult> {
           issues.push({ kind: "baseline-diff", severity: "error", message: `${(d.ratio * 100).toFixed(2)}% of pixels changed${box} (limit ${((opts.tolerance ?? 0.005) * 100).toFixed(2)}%).` });
         }
       }
+    }
+    if (opts.a11y && stats.canvases) {
+      // last: it loads the page again with reduced motion, and what that load logs is not this run's
+      const seen = issues.length;
+      try {
+        result.a11y = await a11yProbe(page, opts.wait ?? 2000);
+        // the probe measures what it can and says nothing about a page that stopped answering after the second
+        // load: one more call, so a hang there ends as page-hung like anywhere else
+        if (!opened.stopped) await page.evaluate("1");
+      } finally {
+        // a run that was stopped during the probe (hung, crashed, out of time) keeps that finding
+        const stop = issues.slice(seen).filter((i) => i.kind === "page-hung" || i.kind === "page-crashed");
+        issues.length = seen;
+        issues.push(...stop);
+      }
+      if (opened.stopped) throw opened.stopped;
+    }
+  } catch (e) {
+    // a page that hung or crashed is a failed check with that issue (already in the list), not a broken tool
+    if (opened.stopped && !(opened.stopped instanceof PageStuckError)) throw opened.stopped;
+    if (!opened.stopped) {
+      // a page too busy to give a screenshot or answer a step in time is the same finding
+      if ((e as Error)?.name !== "TimeoutError") throw e;
+      issues.push({ kind: "page-hung", severity: "error", message: `The page was too busy to answer in time (${(e as Error).message.split("\n")[0]}): its main thread is blocked, or it does far too much work per frame.` });
     }
   } finally {
     await opened.close();
@@ -350,6 +390,7 @@ export function formatCheck(r: CheckResult): string {
   out.push(`backend ${formatBackend(s.backend)}${s.adapter ? ` · adapter ${s.adapter}` : ""}`);
   out.push(...formatIssues(r.issues));
   if (r.scene) out.push("", formatScene(r.scene, { maxNodes: 40 }));
+  if (r.a11y) out.push(...formatA11y(r.a11y));
   if (r.baseline) out.push(`baseline ${r.baseline.name}: ${r.baseline.status}${r.baseline.ratio !== undefined ? ` (${(r.baseline.ratio * 100).toFixed(2)}% changed)` : ""}${r.baseline.diffImage ? ` – diff: ${r.baseline.diffImage}` : ""}`);
   if (r.screenshot) out.push(`screenshot: ${r.screenshot}`);
   return out.join("\n");

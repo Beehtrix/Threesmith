@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Threesmith: the three.js toolkit for coding agents (MCP server, CLI, Claude Code plugin)</title>
-<meta name="description" content="Threesmith checks the three.js code your coding agent writes and runs the page. MCP server, CLI and Claude Code plugin: the API of your installed three version, a 105-rule review, the frame measured per object, live tuning saved back into the code, animation and TSL diagnosis, perf and leak checks, and 3D models without Blender, with a library of 1000 base models.">
+<meta name="description" content="Threesmith checks the three.js code your coding agent writes and runs the page. MCP server, CLI and Claude Code plugin: the API of your installed three version, a 126-rule review, the frame measured per object, live tuning saved back into the code, animation and TSL diagnosis, perf and leak checks, and 3D models without Blender, with a library of 1000 base models.">
 <link rel="canonical" href="https://laaielichter.github.io/Threesmith/">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#faf8f3">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Threesmith">
 <meta property="og:title" content="Threesmith: make any coding agent better at three.js">
-<meta property="og:description" content="The API of your installed three version, a 105-rule review, the frame measured per object, live tuning saved into the code, and 3D models without Blender. MCP server, CLI and Claude Code plugin. MIT.">
+<meta property="og:description" content="The API of your installed three version, a 126-rule review, the frame measured per object, live tuning saved into the code, and 3D models without Blender. MCP server, CLI and Claude Code plugin. MIT.">
 <meta property="og:url" content="https://laaielichter.github.io/Threesmith/">
 <meta property="og:image" content="https://laaielichter.github.io/Threesmith/assets/social.jpg">
 <meta property="og:image:width" content="1280">
@@ -32,7 +32,7 @@
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Windows, macOS, Linux",
   "description": "MCP server, CLI and Claude Code plugin that checks the three.js code coding agents write: the API of the installed three version, a scored review pinned to it, asset and decoder checks, the page run in headless Chromium with the live scene read back, behaviour proven with steps and claims, perf and leak measurements, build checks, and 3D models built without Blender.",
-  "featureList": ["three.js API lookup pinned to the installed version", "Doctor that groups problems by cause", "Scored review with 105 rules incl. shaders and React Three Fiber", "TypeScript type errors answered from the installed release", "Asset path, case and decoder checks", "Headless WebGL 2 check with screenshots and baselines", "Live scene inspector: why objects are not visible", "Play with steps and claims, regression scenarios with JUnit", "Draw-call, triangle and leak measurements", "Upgrade plans per three release with undoable rewrites", "The frame as numbers per object, with claims and an annotated screenshot", "Live tuning in the running page, saved back into the code", "Animation diagnosis, poses and sweeps", "TSL review, node graph and generated shader", "What a change touches and the checks that prove it", "Frames on a virtual clock with a contact sheet and video", "Code that loads a model, vanilla or React Three Fiber", "Attach to your own Chrome for the real GPU", "The same page on two three releases, each change explained by the migration notes, and bisect to the first release that changes it", "Build output check", "103 lessons from real three.js projects", "110 ready-made 3D models (.glb) with text views and lint", "Claude Code plugin with hooks, skills and subagents", "GitHub Action receipt on pull requests"],
+  "featureList": ["three.js API lookup pinned to the installed version", "Doctor that groups problems by cause", "Scored review with 127 rules incl. shaders, React Three Fiber, physics, postprocessing and server rendering", "Shader compile of the source's ShaderMaterial strings with errors at file:line", "Canvas accessibility check on the running page", "TypeScript type errors answered from the installed release", "Asset path, case and decoder checks", "Headless WebGL 2 check with screenshots and baselines", "Live scene inspector: why objects are not visible", "Play with steps and claims, regression scenarios with JUnit", "Draw-call, triangle and leak measurements, load time and a draw-call trace of one frame", "Overdraw measured per pixel and per object", "Upgrade plans per three release with undoable rewrites", "The frame as numbers per object, with claims and an annotated screenshot", "Live tuning in the running page, saved back into the code", "Animation diagnosis, poses and sweeps", "TSL review, node graph and generated shader", "What a change touches and the checks that prove it", "Frames on a virtual clock with a contact sheet and video", "Code that loads a model, vanilla or React Three Fiber", "Attach to your own Chrome for the real GPU", "The same page on two three releases, each change explained by the migration notes, and bisect to the first release that changes it", "Build output check", "104 lessons from real three.js projects", "110 ready-made 3D models (.glb) with text views, turntable renders and lint", "glTF texture resizing and WebP or KTX2 re-encoding", "Claude Code plugin with hooks, skills and subagents", "GitHub Action receipt on pull requests"],
   "url": "https://laaielichter.github.io/Threesmith/",
   "codeRepository": "https://github.com/laaielichter/Threesmith",
   "license": "https://opensource.org/licenses/MIT",
@@ -56,7 +56,7 @@
     { "@type": "Question", "name": "Can Threesmith use my own browser and GPU?",
       "acceptedAnswer": { "@type": "Answer", "text": "Yes. Start Chrome with --remote-debugging-port=9222 and its own --user-data-dir, then three_session with cdp attaches to the tab; every live tool works on the real GPU and stopping only disconnects." } },
     { "@type": "Question", "name": "Does it work with React Three Fiber?",
-      "acceptedAnswer": { "@type": "Answer", "text": "Yes. The review has rules for useFrame (state set every frame, allocations), objects created in render and render priority, and skips rules that R3F handles itself, such as dispose." } }
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes. The review has rules for useFrame (state set every frame, allocations, .clone()), objects created in render, render priority, hooks called conditionally and frameloop demand without invalidate(), and skips rules that R3F handles itself, such as dispose. It also has rules for Rapier and cannon-es, pmndrs postprocessing, and Next, Nuxt and SvelteKit." } }
   ]
 }
 </script>
@@ -69,7 +69,7 @@
 <header class="top"><div class="wrap"><a class="brand" href="./"><img src="logo.svg" alt="" width="36" height="36">threesmith<span class="brand-period">.</span></a><nav class="links" aria-label="Main"><a href="#how">The toolkit</a><a href="models.html">3D models</a><a href="library.html">Library</a><a href="install.html">Docs</a><a class="github-link" href="https://github.com/laaielichter/Threesmith">GitHub <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a><a class="nav-cta" href="#install">Get started</a></nav></div></header>
 <main id="main">
 <section class="studio-hero"><div class="wrap">
-  <div class="hero-copy"><a class="release" href="library.html"><span></span> v0.5.0 · 1000 ready-made models <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a><p class="eyebrow">A little less guessing. A lot more creating.</p><h1>Less debugging.<br>More <em>dimension.</em></h1><p class="hero-lead">The three.js toolkit for coding agents. It checks the code your agent writes against the three.js you have installed, opens the page to see what it really draws, and builds the 3D models it needs. MCP server, CLI and Claude Code plugin.</p><div class="btns"><a class="btn" href="#install">Give your agent the tools <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a><a class="text-link" href="#proof">See the difference <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a></div><div class="hero-command cmd"><span>$</span><code id="c1">npx -y threesmith doctor</code><button type="button" data-copy="c1">Copy</button></div><p class="hero-note">Local. Open source. MIT licensed. <a href="https://github.com/laaielichter/Threesmith" style="color:inherit">★ Star it on GitHub</a></p></div>
+  <div class="hero-copy"><a class="release" href="#new"><span></span> v0.7 · layout check: floating, sunk, cutting through <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a><p class="eyebrow">A little less guessing. A lot more creating.</p><h1>Less debugging.<br>More <em>dimension.</em></h1><p class="hero-lead">The three.js toolkit for coding agents. It checks the code your agent writes against the three.js you have installed, opens the page to see what it really draws, and builds the 3D models it needs. MCP server, CLI and Claude Code plugin.</p><div class="btns"><a class="btn" href="#install">Give your agent the tools <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a><a class="text-link" href="#proof">See the difference <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a></div><div class="hero-command cmd"><span>$</span><code id="c1">npx -y threesmith doctor</code><button type="button" data-copy="c1">Copy</button></div><p class="hero-note">Local. Open source. MIT licensed. <a href="https://github.com/laaielichter/Threesmith" style="color:inherit">★ Star it on GitHub</a></p></div>
   <div class="showcase"><div class="showcase-bar"><span><i></i> The creation space</span><span>01 / ROBOT</span></div><div class="model-stage" id="model-stage" data-state="loading"><img id="model-fallback" src="assets/robot-poster.jpg" alt="Friendly orange-and-white robot built by Threesmith" width="800" height="800"><span class="axis-label axis-y" aria-hidden="true">Y</span><span class="axis-label axis-x" aria-hidden="true">X</span><span class="axis-label axis-z" aria-hidden="true">Z</span></div><div class="viewer-toolbar" role="group" aria-label="Model preview controls"><button type="button" data-viewer="left" aria-label="Rotate model left" disabled><svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m12 4-6 6 6 6"/></svg></button><button type="button" data-viewer="right" aria-label="Rotate model right" disabled><svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m8 4 6 6-6 6"/></svg></button><button type="button" data-viewer="wireframe" aria-pressed="false" disabled>Wireframe</button><button type="button" data-viewer="rotation" aria-pressed="false" disabled>Rotate model</button><button type="button" data-viewer="reset" disabled>Reset view</button></div><div class="model-details"><div><b>Say hello to possibility.</b><p>Real output of <code>model build robot --param scheme=1 -o robot.glb</code></p></div><a href="models.html" aria-label="Explore the model gallery"><svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a></div><p class="viewer-status" id="viewer-status" role="status">Real Threesmith model · interactive preview optional</p></div>
 </div></section>
 <div class="compat wrap"><span>One toolkit. Your favorite agent.</span><b>Claude Code</b><b>Codex</b><b>Cursor</b><b>VS Code</b><a href="install.html">Any MCP client <svg class="ui-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></a></div>
@@ -171,8 +171,12 @@ screenshot: ./examples/agent-mistakes/.threesmith/last.png<!--/out--></pre></div
   </div>
 </div></section>
 
+<section id="new"><div class="wrap">
+  <div class="section-heading"><div><p class="eyebrow">NEW IN 0.6</p><h2>More frameworks.<br>More things measured.</h2></div><p class="sub">21 framework rules, each with a firing and a quiet test, a shader compile without running the app, and new measurements of the running page. <a href="https://github.com/laaielichter/Threesmith/blob/main/CHANGELOG.md">The full changelog</a>.</p></div>
+  <div class="feature-grid new-grid"><article><span class="feature-index">01 / FRAMEWORKS</span><div class="feature-symbol symbol-api" aria-hidden="true">{ }</div><h3>R3F, physics, <br>post, SSR.</h3><p>Rules for React Three Fiber, Rapier and cannon-es, pmndrs <code>postprocessing</code>, and Next, Nuxt and SvelteKit: <code>.clone()</code> in <code>useFrame</code>, a physics step with the frame time, <code>window</code> in a file the server imports. 127 rules in all.</p></article><article><span class="feature-index">02 / SHADERS</span><div class="feature-symbol symbol-check" aria-hidden="true">✓</div><h3>Shaders compiled. <br>Errors at your line.</h3><p><code>check --shaders</code> compiles every <code>ShaderMaterial</code> string with the installed three. An <code>onBeforeCompile</code> patch whose text is not in the shader is now an error.</p></article><article><span class="feature-index">03 / LOAD</span><div class="feature-symbol symbol-cube" aria-hidden="true">◷</div><h3>The load, <br>and one frame.</h3><p><code>perf --load</code> times the first frame with something on it, shader waits and bytes per asset type; <code>perf --trace</code> lists one frame's draw calls. <code>ci --budget</code> fails a run over a load limit.</p></article><article><span class="feature-index">04 / PIXELS</span><div class="feature-symbol symbol-api" aria-hidden="true">▦</div><h3>Overdraw <br>and raycasts.</h3><p><code>look --overdraw</code> counts the layers on each pixel and names the objects that fill the most. <code>play</code> times raycasts and names the meshes that need a BVH.</p></article><article><span class="feature-index">05 / ACCESS</span><div class="feature-symbol symbol-check" aria-hidden="true">◎</div><h3>A canvas <br>for everyone.</h3><p><code>check --a11y</code> looks for a text alternative, motion under <code>prefers-reduced-motion</code> and keyboard reach on the running page. Warnings only; it never fails the check.</p></article><article><span class="feature-index">06 / ASSETS</span><div class="feature-symbol symbol-cube" aria-hidden="true">◇</div><h3>Models drawn. <br>Textures shrunk.</h3><p><code>model render</code> draws a turntable sheet of a <code>.glb</code> with your three. <code>gltf optimize</code> resizes textures and re-encodes them as WebP or KTX2, with bytes and GPU memory per texture.</p></article></div>
+</div></section>
 <section id="sees"><div class="wrap">
-  <div class="section-heading"><div><p class="eyebrow">NEW IN 0.4 · FOR AGENTS THAT CANNOT SEE</p><h2>It reads the frame.<br>And tunes it live.</h2></div><p class="sub">Most agents never look at the picture they make. Threesmith measures it, object by object, so any model can check its work, and lets you tune it in the running page without a reload.</p></div>
+  <div class="section-heading"><div><p class="eyebrow">FOR AGENTS THAT CANNOT SEE</p><h2>It reads the frame.<br>And tunes it live.</h2></div><p class="sub">Most agents never look at the picture they make. Threesmith measures it, object by object, so any model can check its work, and lets you tune it in the running page without a reload.</p></div>
   <div class="split look-split">
     <figure class="look-figure"><img src="assets/look-annotated.jpg" width="960" height="540" loading="lazy" alt="A house, a red car and a small robot on grass, each with a numbered coloured box and its share of the frame: 2 House 31%, 3 Car 4.6%, 4 Robot 0.8%"><figcaption>Real output of <code>threesmith look --annotate</code> on three models Threesmith built. The boxes come from the pixels each object really shows.</figcaption></figure>
     <div class="term"><div class="bar"><i></i><i></i><i></i><b>threesmith look</b></div><pre><span class="h">Frame 1280x720: mean luma 182/255, 1.4% near black, 0% near white, background 22%.</span>
@@ -199,15 +203,17 @@ Objects (share of the frame it really shows; place; cut by the edge; hidden):
   <div class="tbl"><table>
     <thead><tr><th>Your agent…</th><th>On its own</th><th>With Threesmith</th></tr></thead>
     <tbody>
-      <tr><td>writes three.js</td><td class="no"><code>Geometry</code>, <code>outputEncoding</code>, <code>examples/js</code>: old habits</td><td>105 rules pinned to the installed release, each with the fix; <code>three_fix</code> does the pure renames, undoable</td></tr>
+      <tr><td>writes three.js</td><td class="no"><code>Geometry</code>, <code>outputEncoding</code>, <code>examples/js</code>: old habits</td><td>127 rules pinned to the installed release, each with the fix; <code>three_fix</code> does the pure renames, undoable</td></tr>
+      <tr><td>adds a framework</td><td class="no"><code>.clone()</code> in <code>useFrame</code>, <code>window</code> at module scope in a Next.js page</td><td>rules for React Three Fiber, Rapier and cannon-es, pmndrs <code>postprocessing</code>, Next, Nuxt and SvelteKit</td></tr>
       <tr><td>calls an API</td><td class="no">guesses a name or import path from memory</td><td><code>three_api</code> reads <code>node_modules/three</code>: signature, deprecation, the right <code>three/addons/…</code> path</td></tr>
-      <tr><td>writes a shader</td><td class="no"><code>#include &lt;encodings_fragment&gt;</code>, a patch on a chunk that is gone</td><td>includes checked against the installed <code>ShaderChunk</code>; patches that silently do nothing found</td></tr>
+      <tr><td>writes a shader</td><td class="no"><code>#include &lt;encodings_fragment&gt;</code>, a patch on a chunk that is gone</td><td>includes checked against the installed <code>ShaderChunk</code>; patches that silently do nothing found; <code>check --shaders</code> compiles them, errors at your line</td></tr>
       <tr><td>loads a model</td><td class="no"><code>/models/Robot.glb</code>: works on a Mac, 404 on the server</td><td><code>three_assets</code> resolves every path like the host does; names missing Draco, meshopt and KTX2 setup</td></tr>
       <tr><td>says "it works"</td><td class="no">never opened the page</td><td><code>three_check</code>: errors with causes, blank frames, screenshots, baselines with a diff</td></tr>
       <tr><td>fixes a bug</td><td class="no">cannot show it was there, or that it is gone</td><td><code>three_play</code> judges claims frame by frame; <code>three_scenario</code> keeps it as a regression test</td></tr>
       <tr><td>upgrades three</td><td class="no">merges the "bump three" PR blind</td><td><code>three_compare</code>: the page on both releases, each change with the migration note that explains it</td></tr>
-      <tr><td>makes it fast</td><td class="no">changes things and hopes</td><td><code>three_perf</code>: draw calls, triangles, programs against a budget; <code>three_leaks</code>: what is never disposed</td></tr>
+      <tr><td>makes it fast</td><td class="no">changes things and hopes</td><td><code>three_perf</code>: draw calls, triangles, programs against a budget, the load, one frame's draw calls; <code>three_leaks</code>: what is never disposed</td></tr>
       <tr><td>ships it</td><td class="no">builds, deploys, sees a 404</td><td><code>three_build</code>: copies of three, missing assets, sub-path URLs, then the built page headless</td></tr>
+      <tr><td>places objects</td><td class="no">a car half in the road, a crate above the table, a lamp post through the bench</td><td><code>three_layout</code> names what floats, sinks, cuts through, z-fights or has the wrong size, with the move that fixes it</td></tr>
       <tr><td>says "it looks right"</td><td class="no">cannot see the picture it made</td><td><code>three_look</code>: per object the share of the frame, its place, cut or hidden, too dark; claims judged on the numbers</td></tr>
       <tr><td>tweaks the look</td><td class="no">guesses a number, edits, reloads, guesses again</td><td><code>three_tune</code>: changes it live in the running page, then writes the value where the code sets it</td></tr>
       <tr><td>animates a model</td><td class="no">a T-pose, a clip that never plays, feet in the floor</td><td><code>three_animation</code>: why it does not play, the pose at any time, the lowest point per step</td></tr>
@@ -219,14 +225,14 @@ Objects (share of the frame it really shows; place; cut by the edge; hidden):
 </div></section>
 
 <section id="tools"><div class="wrap">
-  <h2>45 MCP tools, one CLI</h2>
+  <h2>46 MCP tools, one CLI</h2>
   <p class="sub">Load the sets you need: <code>--tools core,run</code>. Most tools are also CLI commands (<code>threesmith &lt;command&gt; --help</code>).</p>
   <div class="tools">
     <div><h4>core</h4><ul>
       <li><code>three_doctor</code> what is wrong, in order</li>
       <li><code>three_scan</code> the project map</li>
       <li><code>three_api</code> · <code>three_search</code> installed API</li>
-      <li><code>three_review</code> 105 rules, 0-100</li>
+      <li><code>three_review</code> 127 rules, 0-100</li>
       <li><code>three_types</code> tsc, answered for three</li>
       <li><code>three_fix</code> · <code>three_undo</code></li>
       <li><code>three_migrate</code> upgrade plan, per release</li>
@@ -238,13 +244,14 @@ Objects (share of the frame it really shows; place; cut by the edge; hidden):
       <li><code>three_dream</code> learns from past sessions</li>
     </ul></div>
     <div><h4>run</h4><ul>
-      <li><code>three_check</code> headless page, screenshot</li>
+      <li><code>three_check</code> headless page, shaders, a11y</li>
       <li><code>three_inspect</code> why objects are invisible</li>
-      <li><code>three_look</code> the frame as numbers</li>
+      <li><code>three_look</code> the frame as numbers, overdraw</li>
+      <li><code>three_layout</code> floating, sunk, cutting through, z-fighting, size</li>
       <li><code>three_capture</code> frames, contact sheet, video</li>
       <li><code>three_play</code> steps, watch, claims</li>
       <li><code>three_scenario</code> regression tests</li>
-      <li><code>three_perf</code> draw calls, budgets</li>
+      <li><code>three_perf</code> draw calls, load, frame trace</li>
       <li><code>three_device</code> phone and low-end profiles</li>
       <li><code>three_leaks</code> what grows per cycle</li>
       <li><code>three_compare</code> your page on two three releases</li>
@@ -258,14 +265,14 @@ Objects (share of the frame it really shows; place; cut by the edge; hidden):
     <div><h4>build</h4><ul>
       <li><code>three_assets</code> paths, case, decoders</li>
       <li><code>three_decoders</code> Draco, KTX2, meshopt from the installed three</li>
-      <li><code>three_gltf</code> validate, optimise</li>
-      <li><code>three_build</code> the deployed output</li>
+      <li><code>three_gltf</code> validate, optimise, textures</li>
+      <li><code>three_build</code> the deployed output, import cost</li>
     </ul></div>
     <div><h4>model</h4><ul>
       <li><code>three_model_brief</code> · <code>three_model_identify</code></li>
       <li><code>three_model_spec</code> · <code>three_model_build</code></li>
       <li><code>three_model_library</code> 1000 base models</li>
-      <li><code>three_model_view</code> text views</li>
+      <li><code>three_model_view</code> text views, turntable render</li>
       <li><code>three_model_lint</code> · <code>three_model_inspect</code></li>
       <li><code>three_model_code</code> module or R3F component</li>
     </ul></div>
@@ -296,7 +303,7 @@ Objects (share of the frame it really shows; place; cut by the edge; hidden):
   <details><summary>Is it free?</summary><p>Yes. MIT licensed, no account, no telemetry. Everything runs on your machine.</p></details>
   <details><summary>Does it need a GPU or a browser window?</summary><p>No. Most tools read files. The browser tools use headless Chromium with software WebGL 2, which also runs in GitHub Actions.</p></details>
   <details><summary>Which three.js version does it check against?</summary><p>The one in your <code>node_modules/three</code>. A rule knows the release that removed or renamed an API, so the same line is an error on a new release and a warning on an old one, and a rule whose replacement does not exist yet in your release stays quiet.</p></details>
-  <details><summary>Does it work with React Three Fiber?</summary><p>Yes: rules for <code>useFrame</code> (state set every frame, allocations), objects created in render and render priority, and rules R3F handles itself (dispose, colour space) are skipped.</p></details>
+  <details><summary>Does it work with React Three Fiber?</summary><p>Yes: rules for <code>useFrame</code> (state set every frame, allocations, <code>.clone()</code>), objects created in render, render priority, hooks called conditionally and <code>frameloop="demand"</code> without <code>invalidate()</code>; rules R3F handles itself (dispose, colour space) are skipped. The review also knows Rapier and cannon-es, pmndrs <code>postprocessing</code>, and Next, Nuxt and SvelteKit.</p></details>
   <details><summary>Does it send my code anywhere?</summary><p>No. There is no telemetry. Lessons and false-alarm feedback stay in <code>~/.threesmith</code>, scrubbed of names, paths and code.</p></details>
   <details><summary>Can it use my own browser and GPU?</summary><p>Yes. Start Chrome with <code>--remote-debugging-port=9222</code> and its own <code>--user-data-dir</code>, then <code>three_session</code> with <code>cdp</code> attaches to the tab: every live tool works on your real GPU, and stopping only disconnects.</p></details>
   <details><summary>Is there one for Godot?</summary><p>Yes: <a href="https://github.com/laaielichter/Godotwright">Godotwright</a> is the same toolkit for Godot 4. Threesmith follows its design.</p></details>
