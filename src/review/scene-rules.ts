@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assignedName, buildExports, callArgs, closeOf, esc, legacy, loopBodies, splitTop, usesOf, whole } from "./parse.js";
-import type { SourceFile } from "./source.js";
+import { regexEnd, regexScan, type SourceFile } from "./source.js";
 import type { Ctx, Report, Rule } from "./types.js";
 
 /**
@@ -32,6 +32,7 @@ function created(ctx: Ctx, cls: string): { f: SourceFile; at: number; name?: str
 function maskStrings(text: string): string {
   type Frame = { template: boolean; braces: number };
   const stack: Frame[] = [{ template: false, braces: 0 }];
+  const regexes = regexScan();
   const out: string[] = [];
   const blank = (c: string): string => (c === "\n" ? c : " ");
   let i = 0;
@@ -56,6 +57,16 @@ function maskStrings(text: string): string {
         i++;
       }
       continue;
+    }
+    if (c === "/") {
+      // a regular expression literal is not code either: a quote or a backtick inside one opens no string or
+      // template, and a call spelled inside one is not a call
+      const end = regexEnd(text, i, regexes);
+      if (end > 0) {
+        for (let j = i; j < end; j++) out.push(blank(text[j] as string));
+        i = end;
+        continue;
+      }
     }
     if (c === "'" || c === '"') {
       out.push(c);
@@ -98,6 +109,32 @@ function maskStrings(text: string): string {
     i++;
   }
   return out.join("");
+}
+
+/** The innermost `{ ... }` block that contains `at`, in masked code: where a `const`/`let` binding lives. */
+function blockOf(code: string, at: number): { start: number; end: number } {
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    const c = code[i] as string;
+    if (c === "}") depth++;
+    else if (c === "{") {
+      if (depth === 0) return { start: i, end: closeOf(code, i) };
+      depth--;
+    }
+  }
+  return { start: 0, end: code.length };
+}
+
+/** A variable (or `this.` property) assigned from `new Box3(...)`, and whether that assignment is a Box3. */
+interface BoxBinding {
+  name: string;
+  /** Offset of the declaration or assignment. */
+  at: number;
+  /** Enclosing block, so a same-named variable in another scope is a different binding. */
+  start: number;
+  end: number;
+  box: boolean;
+  self: boolean;
 }
 
 /** WebGPURenderer re-uploads DynamicDrawUsage buffers every frame without needsUpdate (renderers/common/Attributes.js). */
@@ -854,6 +891,29 @@ export const SCENE_RULES: Rule[] = [
           const name = assignedName(code, m.index ?? 0);
           if (name) boxNames.add(name);
         }
+        // each name is only a Box3 where its own binding says so: a Box3 in one function must not make an
+        // unrelated same-named variable in another scope a Box3
+        const boxBindings: BoxBinding[] = [];
+        for (const n of boxNames) {
+          const addBinding = (at: number, self: boolean): void => {
+            const head = /^[^;\n]*/.exec(code.slice(at, at + 400))?.[0] ?? "";
+            const { start, end } = blockOf(code, at);
+            boxBindings.push({ name: n, at, start, end, box: newRe("Box3").test(head), self });
+          };
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(m.index ?? 0, false);
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?!=)`, "g"))) addBinding(m.index ?? 0, false);
+          for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?!=)`, "g"))) addBinding(m.index ?? 0, true);
+        }
+        const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
+          let best: BoxBinding | undefined;
+          for (const b of boxBindings) {
+            if (b.name !== name || b.self !== self || b.at > at || at < b.start || at > b.end) continue;
+            const narrower = best !== undefined && b.end - b.start < best.end - best.start;
+            const later = best !== undefined && b.end - b.start === best.end - best.start && b.at > best.at;
+            if (best === undefined || narrower || later) best = b;
+          }
+          return best;
+        };
         // Object3D methods: these names are specific to three
         for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {
           const method = m[1] as string;
@@ -864,7 +924,10 @@ export const SCENE_RULES: Rule[] = [
         // Box3 getSize / getCenter are common names, so only on a receiver known to be a Box3
         const box = (method: string, recv: string, at: number): void => report(f, at, { fix: fixFor(method, recv, "Vector3", method === "getSize" ? "_size" : "_center") });
         for (const n of boxNames) {
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:this\.)?${esc(n)}\s*\.\s*(getSize|getCenter)${noArgs}`, "g"))) box(m[1] as string, n, m.index ?? 0);
+          const re = new RegExp(String.raw`(?<![\w$.])(this\.)?${esc(n)}\s*\.\s*(getSize|getCenter)${noArgs}`, "g");
+          for (const m of code.matchAll(re)) {
+            if (resolveBox(n, m.index ?? 0, Boolean(m[1]))?.box) box(m[2] as string, n, m.index ?? 0);
+          }
         }
         // new Box3( ... ).setFromObject( x ).getSize()
         for (const m of code.matchAll(newRe("Box3"))) {
