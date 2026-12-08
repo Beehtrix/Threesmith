@@ -111,18 +111,45 @@ function maskStrings(text: string): string {
   return out.join("");
 }
 
-/** The innermost `{ ... }` block that contains `at`, in masked code: where a `const`/`let` binding lives. */
-function blockOf(code: string, at: number): { start: number; end: number } {
-  let depth = 0;
-  for (let i = at - 1; i >= 0; i--) {
+interface Block {
+  start: number;
+  end: number;
+}
+
+/** Every `{ ... }` block in masked code, in one pass over it. */
+function blocksOf(code: string): Block[] {
+  const out: Block[] = [];
+  const stack: number[] = [];
+  for (let i = 0; i < code.length; i++) {
     const c = code[i] as string;
-    if (c === "}") depth++;
-    else if (c === "{") {
-      if (depth === 0) return { start: i, end: closeOf(code, i) };
-      depth--;
+    if (c === "{") stack.push(i);
+    else if (c === "}") {
+      const start = stack.pop();
+      if (start !== undefined) out.push({ start, end: i });
     }
   }
-  return { start: 0, end: code.length };
+  return out;
+}
+
+/** The innermost block that contains `at`: where a `const`/`let` binding lives. */
+function scopeAt(code: string, blocks: Block[], at: number): Block {
+  let best: Block | undefined;
+  for (const b of blocks) {
+    if (at <= b.start || at >= b.end) continue;
+    if (!best || b.end - b.start < best.end - best.start) best = b;
+  }
+  return best ?? { start: 0, end: code.length };
+}
+
+/** The class body around `at`: a `this.` property outlives the constructor's block. */
+function classScope(code: string, blocks: Block[], at: number): Block {
+  let best: Block | undefined;
+  for (const b of blocks) {
+    if (at <= b.start || at >= b.end) continue;
+    if (!/\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, b.start - 200), b.start))) continue;
+    if (!best || b.end - b.start < best.end - best.start) best = b;
+  }
+  return best ?? { start: 0, end: code.length };
 }
 
 /** A variable (or `this.` property) assigned from `new Box3(...)`, and whether that assignment is a Box3. */
@@ -893,12 +920,18 @@ export const SCENE_RULES: Rule[] = [
         }
         // each name is only a Box3 where its own binding says so: a Box3 in one function must not make an
         // unrelated same-named variable in another scope a Box3
-        const boxBindings: BoxBinding[] = [];
+        const blocks = blocksOf(code);
+        const bindingsByName = new Map<string, BoxBinding[]>();
         for (const n of boxNames) {
           const addBinding = (at: number, self: boolean): void => {
-            const head = /^[^;\n]*/.exec(code.slice(at, at + 400))?.[0] ?? "";
-            const { start, end } = blockOf(code, at);
-            boxBindings.push({ name: n, at, start, end, box: newRe("Box3").test(head), self });
+            const key = (self ? "this." : "") + n;
+            const list = bindingsByName.get(key) ?? [];
+            if (list.some((b) => b.at === at)) return;
+            // the initializer can start on the next line, so read to the statement's `;`, never just to the newline
+            const init = /^[^;]{0,400}/.exec(code.slice(at, at + 400))?.[0] ?? "";
+            const scope = self ? classScope(code, blocks, at) : scopeAt(code, blocks, at);
+            list.push({ name: n, at, start: scope.start, end: scope.end, box: newRe("Box3").test(init), self });
+            bindingsByName.set(key, list);
           };
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(m.index ?? 0, false);
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?!=)`, "g"))) addBinding(m.index ?? 0, false);
@@ -906,8 +939,8 @@ export const SCENE_RULES: Rule[] = [
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
-          for (const b of boxBindings) {
-            if (b.name !== name || b.self !== self || b.at > at || at < b.start || at > b.end) continue;
+          for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
+            if (b.at > at || at < b.start || at > b.end) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
             const later = best !== undefined && b.end - b.start === best.end - best.start && b.at > best.at;
             if (best === undefined || narrower || later) best = b;
@@ -926,7 +959,9 @@ export const SCENE_RULES: Rule[] = [
         for (const n of boxNames) {
           const re = new RegExp(String.raw`(?<![\w$.])(this\.)?${esc(n)}\s*\.\s*(getSize|getCenter)${noArgs}`, "g");
           for (const m of code.matchAll(re)) {
-            if (resolveBox(n, m.index ?? 0, Boolean(m[1]))?.box) box(m[2] as string, n, m.index ?? 0);
+            // at the method, not the receiver: the line, and the inline disable comments, belong to the call
+            const at = (m.index ?? 0) + m[0].lastIndexOf(m[2] as string);
+            if (resolveBox(n, m.index ?? 0, Boolean(m[1]))?.box) box(m[2] as string, n, at);
           }
         }
         // new Box3( ... ).setFromObject( x ).getSize()
