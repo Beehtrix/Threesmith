@@ -193,6 +193,16 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("lets a parameter shadow an outer Box3", () => {
+    const body = "const box = new THREE.Box3();\nfunction read(box = { getSize: () => 1 }) { return box.getSize(); }\nread();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("does not treat a static method's this as an instance", () => {
+    const body = "class Bounds {\n  box = new THREE.Box3();\n  static box = { getSize: () => 1 };\n  static read() { return this.box.getSize(); }\n}\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("keeps a class field used inside an if block in a method", () => {
     const body = "class Bounds {\n  box = new THREE.Box3();\n  size(flag) {\n    if (flag) {\n      return this.box.getSize();\n    }\n  }\n}\n";
     expect(hits(body).map((f) => f.line)).toEqual([7]);

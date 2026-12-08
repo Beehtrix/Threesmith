@@ -152,8 +152,8 @@ function classScope(code: string, blocks: Block[], at: number): Block | undefine
   return best;
 }
 
-/** True when `at` sits in a function's parameter list, whose defaults belong to that function. */
-function inParameterList(code: string, at: number): boolean {
+/** The `(` of the parameter list containing `at`, or -1 when `at` is not in one. */
+function parameterOpen(code: string, at: number): number {
   let depth = 0;
   for (let i = at - 1; i >= 0; i--) {
     const c = code[i];
@@ -164,15 +164,24 @@ function inParameterList(code: string, at: number): boolean {
         continue;
       }
       const close = closeOf(code, i);
-      if (close < 0 || !/^\s*(?:=>|\{)/.test(code.slice(close + 1))) return false;
+      if (close < 0 || !/^\s*(?:=>|\{)/.test(code.slice(close + 1))) return -1;
       // `if (`, `while (` and friends are control flow, not parameter lists
-      return !/\b(?:if|while|for|switch|catch|with)\s*$/.test(code.slice(Math.max(0, i - 20), i));
+      return /\b(?:if|while|for|switch|catch|with)\s*$/.test(code.slice(Math.max(0, i - 20), i)) ? -1 : i;
     }
   }
-  return false;
+  return -1;
 }
 
-/** True when the block at `start` opens a function or method body, not a control-flow block. */
+/** The body block that owns the parameter list containing `at`, if there is one. */
+function parameterScope(code: string, blocks: Block[], at: number): Block | undefined {
+  const open = parameterOpen(code, at);
+  if (open < 0) return undefined;
+  const close = closeOf(code, open);
+  if (close < 0) return undefined;
+  const brace = code.indexOf("{", close + 1);
+  return brace < 0 ? undefined : blocks.find((b) => b.start === brace);
+}
+
 /** The `(` matching the `)` that ends just before `start`, or -1. */
 function parenBefore(code: string, start: number): number {
   let i = start - 1;
@@ -202,12 +211,20 @@ function isConstructorBody(code: string, start: number): boolean {
   return open >= 0 && /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 20), open));
 }
 
+/** True when the method body at `start` is `static`: its `this` is the constructor, not the instance. */
+function isStaticMethodBody(code: string, start: number): boolean {
+  const open = parenBefore(code, start);
+  if (open < 0) return false;
+  return /\bstatic\s+(?:[\w$]+\s+)*[\w$]+\s*$/.test(code.slice(Math.max(0, open - 80), open));
+}
+
 /** True when a `this.` at `at` still refers to the instance: not inside an object's own method. */
 function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
   const enclosing = blocks.filter((b) => at > b.start && at < b.end).sort((a, b) => a.end - a.start - (b.end - b.start));
   for (const b of enclosing) {
     // a `{` after `)` opens a function or method body, which rebinds `this`; `=>` and control blocks do not
     if (!isFunctionBody(code, b.start)) continue;
+    if (isStaticMethodBody(code, b.start)) return false;
     const parent = blocks.filter((p) => p.start < b.start && p.end > b.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
     return Boolean(parent && /\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, parent.start - 200), parent.start)));
   }
@@ -987,8 +1004,6 @@ export const SCENE_RULES: Rule[] = [
         const blocks = blocksOf(code);
         const bindingsByName = new Map<string, BoxBinding[]>();
         const addBinding = (name: string, at: number, self: boolean, rhsAt: number): void => {
-          // a `box = null` default in a parameter list belongs to that function, not to the enclosing scope
-          if (!self && inParameterList(code, at)) return;
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
@@ -996,18 +1011,28 @@ export const SCENE_RULES: Rule[] = [
           // statement must not turn this binding into one
           const rhs = code.slice(rhsAt, rhsAt + 200).trimStart();
           const isBox = /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
+          // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
+          // overwrite the outer binding
+          const paramScope = self ? undefined : parameterScope(code, blocks, at);
           const cls = classScope(code, blocks, at);
-          const scope = self ? (cls ?? { start: 0, end: code.length }) : scopeAt(code, blocks, at);
-          // only a field initializer outlives source order; a write inside a method is just a later assignment
-          const inner = scopeAt(code, blocks, at);
-          const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
-          const field = self && (inClassBody || isConstructorBody(code, inner.start));
+          let scope: { start: number; end: number };
+          let field = false;
+          if (paramScope) {
+            scope = paramScope;
+          } else if (self) {
+            scope = cls ?? { start: 0, end: code.length };
+            // only a field initializer outlives source order; a write inside a method is just a later assignment
+            const inner = scopeAt(code, blocks, at);
+            const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
+            field = inClassBody || isConstructorBody(code, inner.start);
+          } else {
+            scope = scopeAt(code, blocks, at);
+          }
           list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field });
           bindingsByName.set(key, list);
           // a class field (`box = new Box3()` directly in the class body) is reached as `this.box` from a method,
           // but a `static` field belongs to the constructor, not to instances
-          if (!self) {
-            const cls = classScope(code, blocks, at);
+          if (!self && !paramScope) {
             const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
             if (cls && cls.start === scope.start && !isStatic) {
               const own = bindingsByName.get(`this.${name}`) ?? [];
