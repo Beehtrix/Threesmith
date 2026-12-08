@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { assignedName, buildExports, callArgs, closeOf, esc, legacy, loopBodies, splitTop, usesOf } from "./parse.js";
+import { assignedName, buildExports, callArgs, closeOf, esc, legacy, loopBodies, splitTop, usesOf, whole } from "./parse.js";
 import type { SourceFile } from "./source.js";
 import type { Ctx, Report, Rule } from "./types.js";
 
@@ -22,6 +22,82 @@ function created(ctx: Ctx, cls: string): { f: SourceFile; at: number; name?: str
     }
   }
   return out;
+}
+
+/**
+ * `text` with the contents of every string and template literal blanked (newlines kept), so offsets and lines match.
+ * Code inside a template's `${ ... }` is kept, because it runs, and strings inside it are blanked too:
+ * `${"mesh.getWorldPosition()"}` calls nothing.
+ */
+function maskStrings(text: string): string {
+  type Frame = { template: boolean; braces: number };
+  const stack: Frame[] = [{ template: false, braces: 0 }];
+  const out: string[] = [];
+  const blank = (c: string): string => (c === "\n" ? c : " ");
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i] as string;
+    const top = stack[stack.length - 1] as Frame;
+    if (top.template) {
+      if (c === "\\") {
+        out.push(blank(c));
+        if (i + 1 < text.length) out.push(blank(text[i + 1] as string));
+        i += 2;
+      } else if (c === "`") {
+        out.push(c);
+        stack.pop();
+        i++;
+      } else if (c === "$" && text[i + 1] === "{") {
+        out.push("$", "{");
+        stack.push({ template: false, braces: 0 });
+        i += 2;
+      } else {
+        out.push(blank(c));
+        i++;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      out.push(c);
+      i++;
+      while (i < text.length) {
+        const d = text[i] as string;
+        if (d === "\\") {
+          out.push(" ");
+          if (i + 1 < text.length) out.push(blank(text[i + 1] as string));
+          i += 2;
+        } else if (d === c) {
+          out.push(c);
+          i++;
+          break;
+        } else if (d === "\n") break;
+        else {
+          out.push(" ");
+          i++;
+        }
+      }
+      continue;
+    }
+    if (c === "`") {
+      out.push(c);
+      stack.push({ template: true, braces: 0 });
+      i++;
+      continue;
+    }
+    if (c === "{") top.braces++;
+    else if (c === "}") {
+      if (top.braces === 0 && stack.length > 1) {
+        out.push("}");
+        stack.pop();
+        i++;
+        continue;
+      }
+      top.braces--;
+    }
+    out.push(c);
+    i++;
+  }
+  return out.join("");
 }
 
 /** WebGPURenderer re-uploads DynamicDrawUsage buffers every frame without needsUpdate (renderers/common/Attributes.js). */
@@ -81,8 +157,8 @@ export function tslImports(f: SourceFile): Map<string, string> {
 function componentBodies(f: SourceFile): { start: number; end: number }[] {
   const out: { start: number; end: number }[] = [];
   const res = [
-    /function\s+[A-Z][\w$]*\s*\([^)]*\)\s*(?::[^{]+)?\{/g,
-    /(?:const|let)\s+[A-Z][\w$]*\s*(?::[^=]+)?=\s*(?:(?:React\.)?(?:memo|forwardRef)\s*\(\s*)?(?:function\s*[\w$]*\s*\([^)]*\)|\([^)]*\)\s*(?::[^=]+)?=>|[\w$]+\s*=>)\s*\{/g,
+    /function\s+[A-Z][\w$]*\s*\([^)]{0,400}\)\s*(?::[^{;]{0,120})?\{/g,
+    /(?:const|let)\s+[A-Z][\w$]*\s*(?::[^=]{0,120})?=\s*(?:(?:React\.)?(?:memo|forwardRef)\s*\(\s*)?(?:function\s*[\w$]*\s*\([^)]{0,400}\)|\([^)]{0,400}\)\s*(?::[^=]{0,120})?=>|[\w$]+\s*=>)\s*\{/g,
   ];
   for (const re of res) {
     for (const m of f.text.matchAll(re)) {
@@ -288,7 +364,7 @@ export const SCENE_RULES: Rule[] = [
     message: "KTX2Loader throws \"Missing initialization with `.detectSupport( renderer )`\" on the first .ktx2 texture.",
     fix: "ktx2Loader.detectSupport( renderer ) once the renderer exists (after await renderer.init() for WebGPURenderer).",
     check(ctx, report) {
-      if (/\.detectSupport(?:Async)?\s*\(/.test(ctx.all)) return;
+      if (/\.detectSupport(?:Async)?\s*\(/.test(whole(ctx))) return;
       const c = created(ctx, "KTX2Loader")[0];
       if (c) report(c.f, c.at);
     },
@@ -314,7 +390,7 @@ export const SCENE_RULES: Rule[] = [
           report(c.f, c.at, { message: `The ${cls} is never passed to the GLTFLoader, so a compressed model throws "${error}".`, fix });
         }
       }
-      if (/setMeshoptDecoder\s*\(/.test(ctx.all)) return;
+      if (/setMeshoptDecoder\s*\(/.test(whole(ctx))) return;
       for (const f of ctx.three) {
         const m = /import\s*\{[^}]*\bMeshoptDecoder\b[^}]*\}\s*from/.exec(f.text);
         if (m) report(f, m.index, { message: "MeshoptDecoder is imported but never set, so meshopt models throw \"setMeshoptDecoder must be called before loading compressed files\".", fix: "gltfLoader.setMeshoptDecoder( MeshoptDecoder );" });
@@ -371,7 +447,7 @@ export const SCENE_RULES: Rule[] = [
       const re = /new\s+(?:[\w$]+\.)?WebGLRenderer\s*\(/;
       const f = ctx.three.find((x) => re.test(x.text));
       if (!f || !/\.render\s*\(/.test(ctx.all)) return;
-      if (/\bsetAnimationLoop\s*\(|\brequestAnimationFrame\s*\(|webglcontext(?:restored|lost)/.test(ctx.all)) return;
+      if (/\bsetAnimationLoop\s*\(|\brequestAnimationFrame\s*\(|webglcontext(?:restored|lost)/.test(whole(ctx))) return;
       report(f, f.text.search(re));
     },
   },
@@ -594,7 +670,7 @@ export const SCENE_RULES: Rule[] = [
     message: "Objects cast shadows but no object has receiveShadow, so the shadow map is rendered and never shown.",
     fix: "Set receiveShadow = true on the ground and other meshes that should show shadows.",
     check(ctx, report) {
-      if (/receiveShadow/.test(ctx.all)) return;
+      if (/receiveShadow/.test(whole(ctx))) return;
       if (!/shadowMap\s*\.\s*enabled\s*=\s*true|shadowMap\s*:\s*\{[^}]*enabled\s*:\s*true|<Canvas\b[^>]*\bshadows\b/.test(ctx.all)) return;
       // a mesh the project itself makes cast (a light casting onto objects an addon builds says nothing)
       for (const f of ctx.three) {
@@ -656,7 +732,7 @@ export const SCENE_RULES: Rule[] = [
     fix: "new THREE.WebGLRenderer( { stencil: true } ) (R3F: <Canvas gl={{ stencil: true }}>), or stencilBuffer: true on the render target.",
     introducedIn: 163,
     check(ctx, report) {
-      if (/\bstencil\s*:\s*true|stencilBuffer\s*:\s*true/.test(ctx.all)) return;
+      if (/\bstencil\s*:\s*true|stencilBuffer\s*:\s*true/.test(whole(ctx))) return;
       for (const f of ctx.three) {
         const m = /\bstencilWrite\s*[:=]\s*\{?\s*true/.exec(f.text);
         if (m) {
@@ -677,7 +753,7 @@ export const SCENE_RULES: Rule[] = [
     fix: "composer.addPass( new OutputPass() ); as the last pass (import { OutputPass } from 'three/addons/postprocessing/OutputPass.js').",
     introducedIn: 155,
     check(ctx, report) {
-      if (/\bOutputPass\b|GammaCorrectionShader/.test(ctx.all)) return;
+      if (/\bOutputPass\b|GammaCorrectionShader/.test(whole(ctx))) return;
       // three's own EffectComposer only (pmndrs' postprocessing handles color space itself)
       for (const c of created(ctx, "EffectComposer")) if (/from\s+['"]three\/(?:addons|examples\/jsm)\/postprocessing\/EffectComposer\.js['"]/.test(c.f.text)) report(c.f, c.at);
     },
@@ -768,30 +844,16 @@ export const SCENE_RULES: Rule[] = [
       const noArgs = String.raw`\s*\(\s*\)`;
       const fixFor = (method: string, recv: string, cls: string, v: string): string =>
         `Create the ${cls} once and pass it: const ${v} = new THREE.${cls}(); ${recv}.${method}( ${v} ); (not every frame, see alloc-in-loop).`;
-      const created3 = created(ctx, "Box3");
-      // a template literal keeps its ${ ... } expressions: they run
-      const blankTemplate = (t: string): string => {
-        let out = "`";
-        let depth = 0;
-        for (let i = 1; i < t.length - 1; i++) {
-          const c = t[i] as string;
-          if (depth === 0 && c === "$" && t[i + 1] === "{") {
-            depth = 1;
-            out += "${";
-            i++;
-          } else if (depth > 0) {
-            if (c === "{") depth++;
-            else if (c === "}") depth--;
-            out += c;
-          } else out += c === "\n" ? c : " ";
-        }
-        return out + "`";
-      };
       for (const f of ctx.three) {
-        // same offsets as f.text, string contents blanked so a call written inside a string is not reported
-        const code = f.text.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\[\s\S]|[^\\`])*`/g, (s) => (s[0] === "`" ? blankTemplate(s) : s[0] + s.slice(1, -1).replace(/[^\n]/g, " ") + s.slice(-1)));
-        // a Box3 variable counts only in the file that creates it
-        const boxNames = new Set(created3.flatMap((c) => (c.f === f && c.name ? [c.name] : [])));
+        // same offsets as f.text: string contents blanked so a call written inside a string is not reported,
+        // and code inside a template's ${ ... } kept, because that code runs
+        const code = maskStrings(f.text);
+        // a Box3 variable counts only in the file that creates it, and only when the constructor is real code
+        const boxNames = new Set<string>();
+        for (const m of code.matchAll(newRe("Box3"))) {
+          const name = assignedName(code, m.index ?? 0);
+          if (name) boxNames.add(name);
+        }
         // Object3D methods: these names are specific to three
         for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {
           const method = m[1] as string;
@@ -813,8 +875,11 @@ export const SCENE_RULES: Rule[] = [
             const open = at + 1 + next[0].length - 1;
             const close = closeOf(code, open);
             if (close < 0) break;
-            if ((next[1] === "getSize" || next[1] === "getCenter") && !code.slice(open + 1, close).trim()) {
-              box(next[1], "box", at + 1);
+            const method = next[1] as string;
+            if ((method === "getSize" || method === "getCenter") && !code.slice(open + 1, close).trim()) {
+              // at the method name, not the `)` of the call before it: the line, and the inline disable comments
+              // that run.ts checks against it, belong to the call that has no argument
+              box(method, "box", at + 1 + next[0].indexOf(method));
               break;
             }
             at = close;
@@ -836,6 +901,32 @@ export const SCENE_RULES: Rule[] = [
     },
   },
   {
+    id: "readonly-transform-assign",
+    category: "correctness",
+    severity: "error",
+    title: "Read-only transform property replaced",
+    message: "`position`, `rotation`, `quaternion` and `scale` are read-only properties on every THREE.Object3D; assigning a new object throws in a module and is ignored in a classic script, so the transform stays at its default.",
+    fix: "Write into the existing object: mesh.position.set( x, y, z ) or .copy( v ); mesh.rotation.set( x, y, z ); mesh.scale.setScalar( 2 ) or .set( x, y, z ); mesh.quaternion.copy( q ).",
+    check(ctx, report) {
+      const OBJECT3D = "Object3D|Mesh|Group|Scene|Points|Line|LineSegments|LineLoop|Sprite|InstancedMesh|SkinnedMesh|Bone|LOD|PerspectiveCamera|OrthographicCamera|ArrayCamera|CubeCamera|DirectionalLight|SpotLight|PointLight|AmbientLight|HemisphereLight|RectAreaLight|LightProbe";
+      const made = created(ctx, OBJECT3D);
+      const fixes: Record<string, string> = {
+        position: "position.set( x, y, z ); or .position.copy( v );",
+        rotation: "rotation.set( x, y, z );",
+        quaternion: "quaternion.copy( q );",
+        scale: "scale.setScalar( 2 ); or .scale.set( x, y, z );",
+      };
+      for (const f of ctx.three) {
+        const names = new Set<string>();
+        for (const c of made) if (c.f === f && c.name) names.add(c.name);
+        for (const name of names) {
+          const re = new RegExp(String.raw`(?<![\w$.])${esc(name)}\s*\.\s*(position|rotation|quaternion|scale)\s*=(?!=)`, "g");
+          for (const m of f.text.matchAll(re)) report(f, m.index ?? 0, { fix: `${name}.${fixes[m[1] ?? "position"]}` });
+        }
+      }
+    },
+  },
+  {
     id: "rotation-degrees",
     category: "correctness",
     severity: "warn",
@@ -846,6 +937,9 @@ export const SCENE_RULES: Rule[] = [
       const deg = String.raw`-?(?:45|90|180|270|360)(?![\d.])`;
       for (const f of ctx.three) {
         for (const m of f.text.matchAll(new RegExp(String.raw`\.rotation\s*\.\s*[xyz]\s*[-+]?=(?!=)\s*(${deg})|\.rotation\s*\.\s*set\s*\(\s*(?:[^,()]+,\s*){0,2}(${deg})\s*[,)]|\.rotate[XYZ]\s*\(\s*(${deg})\s*\)`, "g"))) {
+          // 90 * Math.PI / 180, 180 * (Math.PI / 180), 45 * DEG2RAD: degrees turned into radians right there
+          const rest = f.text.slice((m.index ?? 0) + m[0].length - (m[2] !== undefined || m[3] !== undefined ? 1 : 0), (m.index ?? 0) + m[0].length + 4);
+          if (/^\s*[*/]/.test(rest)) continue;
           const d = Math.abs(Number(m[1] ?? m[2] ?? m[3]));
           report(f, m.index ?? 0, { message: `Rotations are in radians; ${d} here is about ${(d / (2 * Math.PI)).toFixed(0)} turns, not ${d} degrees.`, fix: `Use radians: THREE.MathUtils.degToRad( ${d} ) (${{ 45: "Math.PI / 4", 90: "Math.PI / 2", 180: "Math.PI", 270: "Math.PI * 1.5", 360: "Math.PI * 2" }[d]}).` });
         }
