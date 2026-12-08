@@ -141,15 +141,15 @@ function scopeAt(code: string, blocks: Block[], at: number): Block {
   return best ?? { start: 0, end: code.length };
 }
 
-/** The class body around `at`: a `this.` property outlives the constructor's block. */
-function classScope(code: string, blocks: Block[], at: number): Block {
+/** The class body around `at`, if there is one: a `this.` property outlives the constructor's block. */
+function classScope(code: string, blocks: Block[], at: number): Block | undefined {
   let best: Block | undefined;
   for (const b of blocks) {
     if (at <= b.start || at >= b.end) continue;
     if (!/\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, b.start - 200), b.start))) continue;
     if (!best || b.end - b.start < best.end - best.start) best = b;
   }
-  return best ?? { start: 0, end: code.length };
+  return best;
 }
 
 /** A variable (or `this.` property) assigned from `new Box3(...)`, and whether that assignment is a Box3. */
@@ -922,20 +922,31 @@ export const SCENE_RULES: Rule[] = [
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
         const bindingsByName = new Map<string, BoxBinding[]>();
+        const addBinding = (name: string, at: number, self: boolean, rhsAt: number): void => {
+          const key = (self ? "this." : "") + name;
+          const list = bindingsByName.get(key) ?? [];
+          if (list.some((b) => b.at === at)) return;
+          // only the assignment's own value decides: in semicolon-free source a later `new Box3()` in the next
+          // statement must not turn this binding into one
+          const rhs = code.slice(rhsAt, rhsAt + 200).trimStart();
+          const isBox = /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
+          const scope = self ? (classScope(code, blocks, at) ?? { start: 0, end: code.length }) : scopeAt(code, blocks, at);
+          list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self });
+          bindingsByName.set(key, list);
+          // a class field (`box = new Box3()` directly in the class body) is reached as `this.box` from a method
+          if (!self) {
+            const cls = classScope(code, blocks, at);
+            if (cls && cls.start === scope.start) {
+              const own = bindingsByName.get(`this.${name}`) ?? [];
+              if (!own.some((b) => b.at === at)) own.push({ name, at, start: scope.start, end: scope.end, box: isBox, self: true });
+              bindingsByName.set(`this.${name}`, own);
+            }
+          }
+        };
         for (const n of boxNames) {
-          const addBinding = (at: number, self: boolean): void => {
-            const key = (self ? "this." : "") + n;
-            const list = bindingsByName.get(key) ?? [];
-            if (list.some((b) => b.at === at)) return;
-            // the initializer can start on the next line, so read to the statement's `;`, never just to the newline
-            const init = /^[^;]{0,400}/.exec(code.slice(at, at + 400))?.[0] ?? "";
-            const scope = self ? classScope(code, blocks, at) : scopeAt(code, blocks, at);
-            list.push({ name: n, at, start: scope.start, end: scope.end, box: newRe("Box3").test(init), self });
-            bindingsByName.set(key, list);
-          };
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(m.index ?? 0, false);
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?!=)`, "g"))) addBinding(m.index ?? 0, false);
-          for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?!=)`, "g"))) addBinding(m.index ?? 0, true);
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?!=)`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
+          for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?!=)`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
