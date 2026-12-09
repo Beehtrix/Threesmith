@@ -1041,7 +1041,7 @@ export const SCENE_RULES: Rule[] = [
             // write inside `if (true) { box = ... }` would leave the outer binding in force afterwards
             const target = (bindingsByName.get(name) ?? [])
               .filter((b) => !b.field && at > b.start && at < b.end)
-              .sort((a, b) => b.end - b.start - (a.end - a.start) || b.at - a.at)[0];
+              .sort((a, b) => a.end - a.start - (b.end - b.start) || b.at - a.at)[0];
             scope = target ?? inner;
           }
           list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field });

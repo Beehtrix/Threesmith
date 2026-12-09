@@ -203,6 +203,11 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("does not let a nested function's Box3 change an outer receiver", () => {
+    const body = "const box = { getSize: () => 1 };\nfunction make() { const box = new THREE.Box3(); }\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("applies a nested-block write to the outer binding", () => {
     const body = "let box = new THREE.Box3();\nif (true) { box = { getSize: () => 1 }; }\nbox.getSize();\n";
     expect(hits(body)).toEqual([]);
