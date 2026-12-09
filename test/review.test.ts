@@ -198,6 +198,16 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("does not let a class field shadow an outer lexical variable", () => {
+    const body = "const box = { getSize: () => 1 };\nclass Bounds { box = new THREE.Box3(); read() { return box.getSize(); } }\nnew Bounds().read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("applies a nested-block write to the outer binding", () => {
+    const body = "let box = new THREE.Box3();\nif (true) { box = { getSize: () => 1 }; }\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("does not treat a static method's this as an instance", () => {
     const body = "class Bounds {\n  box = new THREE.Box3();\n  static box = { getSize: () => 1 };\n  static read() { return this.box.getSize(); }\n}\n";
     expect(hits(body)).toEqual([]);

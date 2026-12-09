@@ -1003,7 +1003,7 @@ export const SCENE_RULES: Rule[] = [
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
         const bindingsByName = new Map<string, BoxBinding[]>();
-        const addBinding = (name: string, at: number, self: boolean, rhsAt: number): void => {
+        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false): void => {
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
@@ -1015,6 +1015,8 @@ export const SCENE_RULES: Rule[] = [
           // overwrite the outer binding
           const paramScope = self ? undefined : parameterScope(code, blocks, at);
           const cls = classScope(code, blocks, at);
+          const inner = scopeAt(code, blocks, at);
+          const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
           let scope: { start: number; end: number };
           let field = false;
           if (paramScope) {
@@ -1022,27 +1024,31 @@ export const SCENE_RULES: Rule[] = [
           } else if (self) {
             scope = cls ?? { start: 0, end: code.length };
             // only a field initializer outlives source order; a write inside a method is just a later assignment
-            const inner = scopeAt(code, blocks, at);
-            const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
             field = inClassBody || isConstructorBody(code, inner.start);
+          } else if (inClassBody) {
+            // a class-body field is reached as `this.box`, never as a lexical name
+            const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
+            if (!isStatic) {
+              const own = bindingsByName.get(`this.${name}`) ?? [];
+              if (!own.some((b) => b.at === at)) own.push({ name, at, start: cls.start, end: cls.end, box: isBox, self: true, field: true });
+              bindingsByName.set(`this.${name}`, own);
+            }
+            return;
+          } else if (declaration) {
+            scope = inner;
           } else {
-            scope = scopeAt(code, blocks, at);
+            // an assignment updates the declaration it targets, even from a nested block; otherwise a
+            // write inside `if (true) { box = ... }` would leave the outer binding in force afterwards
+            const target = (bindingsByName.get(name) ?? [])
+              .filter((b) => !b.field && at > b.start && at < b.end)
+              .sort((a, b) => b.end - b.start - (a.end - a.start) || b.at - a.at)[0];
+            scope = target ?? inner;
           }
           list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field });
           bindingsByName.set(key, list);
-          // a class field (`box = new Box3()` directly in the class body) is reached as `this.box` from a method,
-          // but a `static` field belongs to the constructor, not to instances
-          if (!self && !paramScope) {
-            const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
-            if (cls && cls.start === scope.start && !isStatic) {
-              const own = bindingsByName.get(`this.${name}`) ?? [];
-              if (!own.some((b) => b.at === at)) own.push({ name, at, start: scope.start, end: scope.end, box: isBox, self: true, field: true });
-              bindingsByName.set(`this.${name}`, own);
-            }
-          }
         };
         for (const n of boxNames) {
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length, true);
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
           for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
         }
