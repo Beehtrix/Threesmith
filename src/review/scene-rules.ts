@@ -178,8 +178,68 @@ function parameterScope(code: string, blocks: Block[], at: number): Block | unde
   if (open < 0) return undefined;
   const close = closeOf(code, open);
   if (close < 0) return undefined;
+  const arrow = /^\s*=>\s*/.exec(code.slice(close + 1));
+  if (arrow) {
+    const bodyStart = close + 1 + arrow[0].length;
+    if (code[bodyStart] === "{") return blocks.find((b) => b.start === bodyStart);
+    let depth = 0;
+    let end = code.length;
+    for (let i = bodyStart; i < code.length; i++) {
+      const c = code[i];
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+        depth--;
+      } else if ((c === ";" || c === ",") && depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    return { start: bodyStart, end };
+  }
   const brace = code.indexOf("{", close + 1);
   return brace < 0 ? undefined : blocks.find((b) => b.start === brace);
+}
+
+/** True when `at` is a top-level parameter name with no default: it shadows an outer name in the body. */
+function isOrdinaryParameter(code: string, at: number): boolean {
+  const open = parameterOpen(code, at);
+  if (open < 0) return false;
+  const close = closeOf(code, open);
+  if (close < 0 || at <= open || at >= close) return false;
+  let depth = 0;
+  let segStart = open + 1;
+  for (let i = open + 1; i <= close; i++) {
+    const c = code[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    if (i === close || (c === "," && depth === 0)) {
+      const seg = code.slice(segStart, i);
+      const m = /^\s*(?:\.\.\.)?([\w$]+)/.exec(seg);
+      if (m && at === segStart + m[0].length - m[1]!.length) {
+        return !code.slice(at + m[1]!.length, i).trimStart().startsWith("=");
+      }
+      segStart = i + 1;
+    }
+  }
+  return false;
+}
+
+/** True when the block at `start` is a function body, including an arrow body (which scopes `var`). */
+function isFunctionScopeBlock(code: string, start: number): boolean {
+  if (/=>\s*$/.test(code.slice(Math.max(0, start - 12), start))) return true;
+  return isFunctionBody(code, start);
+}
+
+/** The nearest function body around `at`, or the file: where a `var` binding lives. */
+function varScope(code: string, blocks: Block[], at: number): Block {
+  const containing = blocks
+    .filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start))
+    .sort((a, b) => a.end - a.start - (b.end - b.start));
+  return containing[0] ?? { start: 0, end: code.length };
 }
 
 /** The `(` matching the `)` that ends just before `start`, or -1. */
@@ -1027,7 +1087,7 @@ export const SCENE_RULES: Rule[] = [
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
         const bindingsByName = new Map<string, BoxBinding[]>();
-        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false): void => {
+        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false): void => {
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
@@ -1046,6 +1106,8 @@ export const SCENE_RULES: Rule[] = [
           if (paramScope) {
             scope = paramScope;
           } else if (self) {
+            // a nested object's own method rebinds `this`; its write does not update the enclosing class field
+            if (!thisIsInstance(code, blocks, at)) return;
             scope = cls ?? { start: 0, end: code.length };
             // only a field initializer outlives source order; a write inside a method is just a later assignment
             field = inClassBody || isConstructorBody(code, inner.start);
@@ -1059,7 +1121,7 @@ export const SCENE_RULES: Rule[] = [
             }
             return;
           } else if (declaration) {
-            scope = inner;
+            scope = isVar ? varScope(code, blocks, at) : inner;
           } else {
             // an assignment updates the declaration it targets, even from a nested block; otherwise a
             // write inside `if (true) { box = ... }` would leave the outer binding in force afterwards
@@ -1072,7 +1134,11 @@ export const SCENE_RULES: Rule[] = [
           bindingsByName.set(key, list);
         };
         for (const n of boxNames) {
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length, true);
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}(?![\w$])`, "g"))) {
+            const at = m.index ?? 0;
+            if (isOrdinaryParameter(code, at)) addBinding(n, at, false, at + n.length, true);
+          }
+          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length, true, m[1] === "var");
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
           for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
         }

@@ -198,6 +198,29 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("lets an ordinary parameter shadow an outer Box3", () => {
+    const body = "const box = new THREE.Box3();\nfunction read(box) { return box.getSize(); }\nread({ getSize: () => 1 });\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("does not let a nested object method write update a class field", () => {
+    const body =
+      "class Bounds {\n" +
+      "  box = { getSize: () => 1 };\n" +
+      "  read() {\n" +
+      "    const panel = { reset() { this.box = new THREE.Box3(); } };\n" +
+      "    panel.reset();\n" +
+      "    return this.box.getSize();\n" +
+      "  }\n" +
+      "}\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("keeps a var declaration visible outside its block", () => {
+    const body = "if (true) { var box = new THREE.Box3(); }\nbox.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([4]);
+  });
+
   it("does not let a class field shadow an outer lexical variable", () => {
     const body = "const box = { getSize: () => 1 };\nclass Bounds { box = new THREE.Box3(); read() { return box.getSize(); } }\nnew Bounds().read();\n";
     expect(hits(body)).toEqual([]);
