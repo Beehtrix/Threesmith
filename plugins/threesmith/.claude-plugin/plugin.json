@@ -1,7 +1,7 @@
 {
   "name": "threesmith",
   "version": "0.7.3",
-  "description": "Makes Claude Code better at three.js: the API of your installed three version, a scored review pinned to it (127 rules incl. shaders and R3F), upgrade plans per release and the page compared on two three releases, asset and decoder checks, the page run headless with the live scene read back, play with claims, perf, device and leak checks, build checks, and 3D models built without Blender. Reviews every three.js file Claude edits, with skills for debugging, performance, upgrades, shipping and models.",
+  "description": "Makes Claude Code better at three.js: the API of your installed three version, a scored review pinned to it (128 rules incl. shaders and R3F), upgrade plans per release and the page compared on two three releases, asset and decoder checks, the page run headless with the live scene read back, play with claims, perf, device and leak checks, build checks, and 3D models built without Blender. Reviews every three.js file Claude edits, with skills for debugging, performance, upgrades, shipping and models.",
   "author": {
     "name": "laaielichter",
     "url": "https://github.com/laaielichter"

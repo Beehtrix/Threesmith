@@ -1133,7 +1133,7 @@ pcf-soft-shadow (api, info): PCFSoftShadowMap is deprecated
 ```
 
 Worth knowing: `--category <name>` lists only one category; with no query it lists
-all 127 rules.
+all 128 rules.
 
 ## undo
 
