@@ -828,6 +828,30 @@ export const SCENE_RULES: Rule[] = [
     },
   },
   {
+    id: "light-target-not-in-scene",
+    category: "correctness",
+    severity: "warn",
+    title: "Light target is moved but never added to the scene",
+    message: "three.js only updates a light target's world matrix when the target is in the scene graph, so moving light.target.position leaves the light pointing at the origin.",
+    fix: "scene.add( light.target ); (or add both at once: scene.add( light, light.target ))",
+    check(ctx, report) {
+      for (const light of created(ctx, "DirectionalLight|SpotLight")) {
+        if (!light.name) continue;
+        const n = esc(light.name);
+        const text = light.f.text;
+        // the target is aimed somewhere: light.target.position.set(...), .x = ..., .copy(...)
+        const aimed = new RegExp(String.raw`\b${n}\s*\.\s*target\s*\.\s*position\s*(?:\.\s*(?:set|copy|add|sub|setFromMatrixPosition)\s*\(|\s*\.\s*[xyz]\s*[-+*/]?=(?!=))`, "g");
+        const at = aimed.exec(text);
+        if (!at) continue;
+        // handed a target the file already has (player, an object in the scene): that is the author's call
+        if (new RegExp(String.raw`\b${n}\s*\.\s*target\s*=(?!=)\s*(?!new\b)`).test(text)) continue;
+        // the target is added to the scene, alone or next to the light
+        if (new RegExp(String.raw`\.\s*add\s*\([^)]{0,200}\b${n}\s*\.\s*target\b`).test(text)) continue;
+        report(light.f, at.index ?? 0);
+      }
+    },
+  },
+  {
     id: "gltf-texture-flipy",
     category: "correctness",
     severity: "warn",

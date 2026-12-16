@@ -249,6 +249,13 @@ export const CASES: RuleCase[] = [
     quiet: { "a.js": `${GL}renderer.shadowMap.enabled = true;\nlight.castShadow = true;\nmesh.castShadow = true;\nground.receiveShadow = true;\n`, "b.js": `${T}sunLight.castShadow = true;\n` },
   },
   {
+    id: "light-target-not-in-scene",
+    fire: { "a.js": `${T}const sun = new THREE.DirectionalLight(0xffffff, 2);\nsun.position.set(5, 10, 5);\nsun.target.position.set(0, 0, -20);\nscene.add(sun);\n` },
+    quiet: {
+      "a.js": `${T}const sun = new THREE.DirectionalLight(0xffffff, 2);\nsun.target.position.set(0, 0, -20);\nscene.add(sun, sun.target);\nconst spot = new THREE.SpotLight(0xffffff);\nspot.target.position.copy(v);\nscene.add(spot.target);\nconst plain = new THREE.DirectionalLight(0xffffff);\nscene.add(plain);\nconst aim = new THREE.DirectionalLight(0xffffff);\naim.target.position.set(1, 2, 3);\naim.target = player;\nconst other = new THREE.Object3D();\nother.position.set(1, 2, 3);\n`,
+    },
+  },
+  {
     id: "gltf-texture-flipy",
     fire: { "a.js": `${T}import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';\nconst tex = new THREE.TextureLoader().load('skin.png');\nnew GLTFLoader().load('a.glb', (gltf) => { gltf.scene.traverse((o) => { if (o.isMesh) o.material.map = tex; }); scene.add(gltf.scene); });\n` },
     quiet: { "a.js": `${T}import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';\nconst tex = new THREE.TextureLoader().load('skin.png');\ntex.flipY = false;\nnew GLTFLoader().load('a.glb', (gltf) => { gltf.scene.traverse((o) => { if (o.isMesh) o.material.map = tex; }); scene.add(gltf.scene); });\n` },
