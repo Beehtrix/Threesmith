@@ -141,6 +141,33 @@ function scopeAt(code: string, blocks: Block[], at: number): Block {
   return best ?? { start: 0, end: code.length };
 }
 
+/** The `for (...)` header containing `at`, if any: a `let`/`const` there lives for the loop only. */
+function forHeaderScope(code: string, blocks: Block[], at: number): Block | undefined {
+  for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(/g)) {
+    const open = (m.index ?? 0) + m[0].length - 1;
+    if (at <= open) break;
+    const close = closeOf(code, open);
+    if (close < 0 || at >= close) continue;
+    let bodyStart = close + 1;
+    while (bodyStart < code.length && /\s/.test(code[bodyStart] as string)) bodyStart++;
+    if (code[bodyStart] === "{") {
+      const body = blocks.find((b) => b.start === bodyStart);
+      if (body) return { start: open, end: body.end };
+    }
+    let depth = 0;
+    for (let i = bodyStart; i < code.length; i++) {
+      const c = code[i] as string;
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) return { start: open, end: i };
+        depth--;
+      } else if (depth === 0 && c === ";") return { start: open, end: i + 1 };
+    }
+    return { start: open, end: code.length };
+  }
+  return undefined;
+}
+
 /** The class body around `at`, if there is one: a `this.` property outlives the constructor's block. */
 function classScope(code: string, blocks: Block[], at: number): Block | undefined {
   let best: Block | undefined;
@@ -1106,6 +1133,7 @@ export const SCENE_RULES: Rule[] = [
           const paramScope = self ? undefined : parameterScope(code, blocks, at);
           const cls = classScope(code, blocks, at);
           const inner = scopeAt(code, blocks, at);
+          const loopScope = declaration && !isVar ? forHeaderScope(code, blocks, at) : undefined;
           const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
           let scope: { start: number; end: number };
           let field = false;
@@ -1130,7 +1158,7 @@ export const SCENE_RULES: Rule[] = [
             }
             return;
           } else if (declaration) {
-            scope = isVar ? varScope(code, blocks, at) : inner;
+            scope = isVar ? varScope(code, blocks, at) : (loopScope ?? inner);
           } else {
             // an assignment updates the declaration it targets, even from a nested block; otherwise a
             // write inside `if (true) { box = ... }` would leave the outer binding in force afterwards
@@ -1163,8 +1191,8 @@ export const SCENE_RULES: Rule[] = [
             if (!b.field && b.at > at) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
             const sameSpan = best !== undefined && b.end - b.start === best.end - best.start;
-            const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 0);
-            // fields initialize before the constructor body regardless of textual order
+            const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 3);
+            // fields initialize before the constructor body, and a method-local write runs after both regardless of textual order
             const earlierPhase = sameSpan && best !== undefined && rank(b) !== rank(best) && rank(b) > rank(best);
             const later = sameSpan && best !== undefined && rank(b) === rank(best) && b.at > best.at;
             if (best === undefined || narrower || earlierPhase || later) best = b;

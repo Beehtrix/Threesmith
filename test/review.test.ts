@@ -272,6 +272,20 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits("let box = { getSize: () => 1 };\nfunction reset() { box = new THREE.Box3(); box.getSize(); }\n").map((f) => f.line)).toEqual([4]);
   });
 
+  it("lets a method-local write override a field initializer", () => {
+    const body = "class B {\n  box = new THREE.Box3();\n  read() { this.box = { getSize: () => 1 }; return this.box.getSize(); }\n}\nnew B().read();\n";
+    expect(hits(body)).toEqual([]);
+    const inverse = "class B {\n  box = { getSize: () => 1 };\n  read() { this.box = new THREE.Box3(); return this.box.getSize(); }\n}\nnew B().read();\n";
+    expect(hits(inverse).map((f) => f.line)).toEqual([5]);
+  });
+
+  it("scopes a for-header let binding to its loop", () => {
+    const body = "const box = { getSize: () => 1 };\nfor (let box = new THREE.Box3(); false;) {}\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+    expect(hits("for (let box = new THREE.Box3(); false;) {\n  box.getSize();\n}\n").map((f) => f.line)).toEqual([4]);
+    expect(hits("for (var box = new THREE.Box3(); false;) {}\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
+  });
+
   it("lets a constructor write win over a field initializer regardless of textual order", () => {
     const body = "class B {\n  constructor() { this.box = { getSize: () => 1 }; }\n  box = new THREE.Box3();\n  read() { return this.box.getSize(); }\n}\nnew B().read();\n";
     expect(hits(body)).toEqual([]);
