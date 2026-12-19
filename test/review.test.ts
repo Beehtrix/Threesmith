@@ -266,6 +266,18 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body).map((f) => f.line)).toEqual([5]);
   });
 
+  it("keeps a deferred function write from overriding an enclosing-scope call", () => {
+    const body = "let box = { getSize: () => 1 };\nfunction reset() { box = new THREE.Box3(); }\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+    expect(hits("let box = { getSize: () => 1 };\nfunction reset() { box = new THREE.Box3(); box.getSize(); }\n").map((f) => f.line)).toEqual([4]);
+  });
+
+  it("lets a constructor write win over a field initializer regardless of textual order", () => {
+    const body = "class B {\n  constructor() { this.box = { getSize: () => 1 }; }\n  box = new THREE.Box3();\n  read() { return this.box.getSize(); }\n}\nnew B().read();\n";
+    expect(hits(body)).toEqual([]);
+    expect(hits("class B {\n  constructor() { this.box = new THREE.Box3(); }\n  box = { getSize: () => 1 };\n  read() { return this.box.getSize(); }\n}\nnew B().read();\n").map((f) => f.line)).toEqual([6]);
+  });
+
   it("reports the chained call on its own line, so disable-line covers it", () => {
     const chain = "const size = new THREE.Box3()\n  .setFromObject(mesh)\n  .getSize();\n";
     expect(hits(chain).map((f) => f.line)).toEqual([5]);

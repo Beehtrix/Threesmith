@@ -301,8 +301,12 @@ interface BoxBinding {
   end: number;
   box: boolean;
   self: boolean;
-  /** A `this.` binding written directly in the class body, not inside a method. */
+  /** A `this.` binding that outlives source order: a field initializer or a constructor write. */
   field: boolean;
+  /** Initialization phase for a `this.` field: fields run before the constructor body. */
+  init?: "field" | "constructor";
+  /** Enclosing function body, so a deferred write does not override an outer-scope call. */
+  fn?: Block;
 }
 
 /** WebGPURenderer re-uploads DynamicDrawUsage buffers every frame without needsUpdate (renderers/common/Attributes.js). */
@@ -1086,6 +1090,8 @@ export const SCENE_RULES: Rule[] = [
         // each name is only a Box3 where its own binding says so: a Box3 in one function must not make an
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
+        const functionScopeAt = (at: number): Block | undefined =>
+          blocks.filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start)).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
         const bindingsByName = new Map<string, BoxBinding[]>();
         const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false): void => {
           const key = (self ? "this." : "") + name;
@@ -1103,20 +1109,23 @@ export const SCENE_RULES: Rule[] = [
           const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
           let scope: { start: number; end: number };
           let field = false;
+          let init: "field" | "constructor" | undefined;
           if (paramScope) {
             scope = paramScope;
           } else if (self) {
             // a nested object's own method rebinds `this`; its write does not update the enclosing class field
             if (!thisIsInstance(code, blocks, at)) return;
             scope = cls ?? { start: 0, end: code.length };
-            // only a field initializer outlives source order; a write inside a method is just a later assignment
-            field = inClassBody || isConstructorBody(code, inner.start);
+            // only a field initializer or constructor write outlives source order; a method write is deferred
+            const ctor = isConstructorBody(code, inner.start);
+            field = inClassBody || ctor;
+            init = ctor ? "constructor" : inClassBody ? "field" : undefined;
           } else if (inClassBody) {
             // a class-body field is reached as `this.box`, never as a lexical name
             const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
             if (!isStatic) {
               const own = bindingsByName.get(`this.${name}`) ?? [];
-              if (!own.some((b) => b.at === at)) own.push({ name, at, start: cls.start, end: cls.end, box: isBox, self: true, field: true });
+              if (!own.some((b) => b.at === at)) own.push({ name, at, start: cls.start, end: cls.end, box: isBox, self: true, field: true, init: "field" });
               bindingsByName.set(`this.${name}`, own);
             }
             return;
@@ -1130,7 +1139,8 @@ export const SCENE_RULES: Rule[] = [
               .sort((a, b) => a.end - a.start - (b.end - b.start) || b.at - a.at)[0];
             scope = target ?? inner;
           }
-          list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field });
+          const fn = field ? undefined : functionScopeAt(at);
+          list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field, ...(init ? { init } : {}), ...(fn ? { fn } : {}) });
           bindingsByName.set(key, list);
         };
         for (const n of boxNames) {
@@ -1145,12 +1155,19 @@ export const SCENE_RULES: Rule[] = [
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
-            // an instance field is initialized before any method runs, so its source position does not matter;
-            // a write inside a method is an ordinary later assignment and must stay ordered
-            if ((!b.field && b.at > at) || at < b.start || at > b.end) continue;
+            if (at < b.start || at > b.end) continue;
+            // a write inside a function or method body only applies where that function runs; it must not
+            // override an enclosing-scope call merely because its source offset is earlier
+            if (!b.field && b.fn && (at < b.fn.start || at > b.fn.end)) continue;
+            // an instance field or constructor write is initialized before any method runs; ordinary writes stay ordered
+            if (!b.field && b.at > at) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
-            const later = best !== undefined && b.end - b.start === best.end - best.start && b.at > best.at;
-            if (best === undefined || narrower || later) best = b;
+            const sameSpan = best !== undefined && b.end - b.start === best.end - best.start;
+            const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 0);
+            // fields initialize before the constructor body regardless of textual order
+            const earlierPhase = sameSpan && best !== undefined && rank(b) !== rank(best) && rank(b) > rank(best);
+            const later = sameSpan && best !== undefined && rank(b) === rank(best) && b.at > best.at;
+            if (best === undefined || narrower || earlierPhase || later) best = b;
           }
           return best;
         };
