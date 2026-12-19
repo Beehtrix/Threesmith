@@ -204,6 +204,19 @@ interface ParamIndex {
   ordinary: Map<number, Block>;
 }
 
+/** True when an expression can continue after the line break at `nl` (no automatic semicolon here). */
+function expressionContinuesLine(code: string, nl: number): boolean {
+  let p = nl - 1;
+  while (p >= 0 && /[ \t\r]/.test(code[p] as string)) p--;
+  let n = nl + 1;
+  while (n < code.length && /[ \t\r\n]/.test(code[n] as string)) n++;
+  if (n >= code.length) return false;
+  const prev = p >= 0 ? (code[p] as string) : "";
+  if (/[+\-*/%&|^!~=<>?:,.(\[{]/.test(prev)) return true;
+  const next = code[n] as string;
+  return ".([+*/%&|^<>=?:-".includes(next);
+}
+
 /** The scope of an arrow's body that starts at `bodyStart`: its block or its expression. */
 function arrowBodyScope(code: string, blocks: Block[], bodyStart: number): Block {
   if (code[bodyStart] === "{") return blocks.find((b) => b.start === bodyStart) ?? { start: bodyStart, end: bodyStart };
@@ -211,6 +224,10 @@ function arrowBodyScope(code: string, blocks: Block[], bodyStart: number): Block
   let end = code.length;
   for (let i = bodyStart; i < code.length; i++) {
     const c = code[i];
+    if (c === "\n" && depth === 0 && !expressionContinuesLine(code, i)) {
+      end = i;
+      break;
+    }
     if (c === "(" || c === "[" || c === "{") depth++;
     else if (c === ")" || c === "]" || c === "}") {
       if (depth === 0) {
@@ -226,44 +243,165 @@ function arrowBodyScope(code: string, blocks: Block[], bodyStart: number): Block
   return { start: bodyStart, end };
 }
 
-/** The body after a parameter list, allowing a return-type annotation before `=>` or `{`. */
-function bodyAfterParen(code: string, close: number): { arrow: boolean; start: number } | undefined {
-  let j = close + 1;
+function skipSpace(code: string, j: number): number {
   while (j < code.length && /\s/.test(code[j] as string)) j++;
+  return j;
+}
+
+/** True when `(` at `open` starts a function/method parameter list, not a call or control statement. */
+function isFunctionSignatureOpen(code: string, open: number): boolean {
+  const before = code.slice(Math.max(0, open - 180), open);
+  if (/\bfunction\s*\*?\s*(?:[\w$]+\s*)?$/.test(before)) return true;
+  const m = /(?:^|[{};,\n])\s*(?:(?:public|private|protected|static|async|get|set|readonly|override|abstract|declare|accessor)\s+)*(?:\*\s*)?#?[\w$]+\s*$/.exec(before);
+  if (m) {
+    const name = /#?([\w$]+)\s*$/.exec(m[0])?.[1] ?? "";
+    if (name && !/^(?:if|for|while|switch|catch|with)$/.test(name)) return true;
+  }
+  return false;
+}
+
+/** Index after a balanced group used in a TypeScript type annotation. */
+function skipTypeGroup(code: string, j: number): number {
+  const c = code[j] as string;
+  if (c === "(" || c === "[" || c === "{") {
+    const close = closeOf(code, j);
+    return close < 0 ? -1 : close + 1;
+  }
+  if (c === "<") {
+    let depth = 0;
+    for (let i = j; i < code.length; i++) {
+      const d = code[i] as string;
+      if (d === "(" || d === "[" || d === "{") {
+        const end = closeOf(code, i);
+        if (end < 0) return -1;
+        i = end;
+      } else if (d === "<") depth++;
+      else if (d === ">" && code[i - 1] !== "=") {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+  return j;
+}
+
+/** The body after a parameter list, allowing a return-type annotation before `=>` or `{`. */
+function bodyAfterParen(code: string, open: number, close: number): { arrow: boolean; start: number } | undefined {
+  let j = skipSpace(code, close + 1);
   if (code.startsWith("=>", j)) {
-    j += 2;
-    while (j < code.length && /\s/.test(code[j] as string)) j++;
+    j = skipSpace(code, j + 2);
     return { arrow: true, start: j };
   }
-  if (code[j] === "{") return { arrow: false, start: j };
+  if (code[j] === "{") return isFunctionSignatureOpen(code, open) ? { arrow: false, start: j } : undefined;
   if (code[j] !== ":") return undefined;
   j++;
-  let depth = 0;
-  for (; j < code.length && j < close + 300; j++) {
-    const c = code[j] as string;
-    if (c === "(" || c === "[" || c === "<") {
-      depth++;
-      continue;
-    }
-    if (c === ")" || c === "]" || c === ">") {
-      if (depth === 0) return undefined;
-      depth--;
-      continue;
-    }
-    if (depth > 0) {
-      if (c === "{") depth++;
-      else if (c === "}") depth--;
-      continue;
-    }
+  while (j < code.length && j < close + 600) {
+    j = skipSpace(code, j);
+    if (j >= code.length) return undefined;
     if (code.startsWith("=>", j)) {
-      j += 2;
-      while (j < code.length && /\s/.test(code[j] as string)) j++;
+      let p = j - 1;
+      while (p >= 0 && /\s/.test(code[p] as string)) p--;
+      if (code[p] === ")") {
+        j += 2;
+        continue;
+      }
+      j = skipSpace(code, j + 2);
       return { arrow: true, start: j };
     }
-    if (c === "{") return { arrow: false, start: j };
+    const c = code[j] as string;
     if (c === ";") return undefined;
+    if (c === "}" || c === ")" || c === "]") return undefined;
+    if (c === "{") {
+      const cclose = closeOf(code, j);
+      if (cclose < 0) return undefined;
+      const k = skipSpace(code, cclose + 1);
+      const next = code[k];
+      if (next === "{" || code.startsWith("=>", k) || (next !== undefined && "|&[]?".includes(next))) {
+        j = cclose + 1;
+        continue;
+      }
+      return isFunctionSignatureOpen(code, open) ? { arrow: false, start: j } : undefined;
+    }
+    if (c === "(" || c === "[" || c === "<") {
+      const end = skipTypeGroup(code, j);
+      if (end < 0) return undefined;
+      j = end;
+      continue;
+    }
+    j++;
   }
   return undefined;
+}
+
+/** Map each identifier bound by a destructuring parameter pattern to the owning function scope. */
+function registerBindingPattern(code: string, start: number, end: number, scope: Block, ordinary: Map<number, Block>): void {
+  let s = start;
+  let e = end;
+  const trim = (): void => {
+    while (s < e && /\s/.test(code[s] as string)) s++;
+    while (e > s && /\s/.test(code[e - 1] as string)) e--;
+  };
+  trim();
+  if (s >= e) return;
+  if (code.startsWith("...", s)) {
+    registerBindingPattern(code, s + 3, e, scope, ordinary);
+    return;
+  }
+  let depth = 0;
+  for (let i = s; i < e; i++) {
+    const c = code[i] as string;
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === "=" && depth === 0 && code[i + 1] !== ">") {
+      e = i;
+      break;
+    }
+  }
+  trim();
+  if (s >= e) return;
+  const open = code[s] as string;
+  if (open === "{" || open === "[") {
+    const close = closeOf(code, s);
+    if (close < 0 || close > end) return;
+    let depth2 = 0;
+    let segStart = s + 1;
+    for (let i = s + 1; i <= close; i++) {
+      const c = code[i] as string;
+      if (c === "(" || c === "[" || c === "{") depth2++;
+      else if (c === ")" || c === "]" || c === "}") depth2--;
+      if (i === close || (c === "," && depth2 === 0)) {
+        let a = segStart;
+        let b = i;
+        if (open === "[") registerBindingPattern(code, a, b, scope, ordinary);
+        else {
+          while (a < b && /\s/.test(code[a] as string)) a++;
+          while (b > a && /\s/.test(code[b - 1] as string)) b--;
+          if (a < b) {
+            if (code.startsWith("...", a)) registerBindingPattern(code, a + 3, b, scope, ordinary);
+            else {
+              let d = 0;
+              let colon = -1;
+              for (let k = a; k < b; k++) {
+                const ck = code[k] as string;
+                if (ck === "(" || ck === "[" || ck === "{") d++;
+                else if (ck === ")" || ck === "]" || ck === "}") d--;
+                else if (ck === ":" && d === 0) {
+                  colon = k;
+                  break;
+                }
+              }
+              if (colon >= 0) registerBindingPattern(code, colon + 1, b, scope, ordinary);
+              else registerBindingPattern(code, a, b, scope, ordinary);
+            }
+          }
+        }
+        segStart = i + 1;
+      }
+    }
+    return;
+  }
+  if (/^[\w$]+/.test(code.slice(s, e))) ordinary.set(s, scope);
 }
 
 /** Parameter lists and ordinary parameters of one masked source, built in one pass. */
@@ -276,7 +414,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     if (/\b(?:if|while|for(?:\s+await)?|switch|catch|with)\s*$/.test(before)) continue;
     const close = closeOf(code, open);
     if (close < 0) continue;
-    const body = bodyAfterParen(code, close);
+    const body = bodyAfterParen(code, open, close);
     if (!body) continue;
     const scope = body.arrow ? arrowBodyScope(code, blocks, body.start) : blocks.find((b) => b.start === body.start);
     if (!scope) continue;
@@ -289,10 +427,24 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
       else if (c === ")" || c === "]" || c === "}") depth--;
       if (i === close || (c === "," && depth === 0)) {
         const seg = code.slice(segStart, i);
-        const pm = /^\s*(?:\.\.\.)?([\w$]+)/.exec(seg);
-        if (pm) {
-          const at = segStart + pm[0].length - pm[1]!.length;
-          if (!/^\s*=/.test(seg.slice(pm[0].length))) ordinary.set(at, scope);
+        const lead = seg.search(/\S/);
+        if (lead >= 0) {
+          let p = segStart + lead;
+          if (code.startsWith("...", p)) {
+            p += 3;
+            while (p < i && /\s/.test(code[p] as string)) p++;
+          }
+          if (code[p] === "{" || code[p] === "[") {
+            const patClose = closeOf(code, p);
+            if (patClose >= 0 && patClose < i) registerBindingPattern(code, p, patClose + 1, scope, ordinary);
+            else registerBindingPattern(code, p, i, scope, ordinary);
+          } else {
+            const pm = /^\s*(?:\.\.\.)?([\w$]+)/.exec(seg);
+            if (pm) {
+              const at = segStart + pm[0].length - pm[1]!.length;
+              if (!/^\s*=/.test(seg.slice(pm[0].length))) ordinary.set(at, scope);
+            }
+          }
         }
         segStart = i + 1;
       }
@@ -352,7 +504,7 @@ function parenBefore(code: string, start: number): number {
     if (code.charAt(i) === ")") depth++;
     else if (code.charAt(i) === "(") {
       depth--;
-      if (depth === 0) return i;
+      if (depth === 0) return isFunctionSignatureOpen(code, i) ? i : -1;
     }
   }
   return -1;
