@@ -125,6 +125,55 @@ function maskStrings(text: string): string {
   return out.join("");
 }
 
+/** Blank everything outside `<script>` tags in HTML, keeping offsets and newlines. */
+function scriptOnly(text: string): string {
+  const out = text.split("");
+  const blank = (a: number, b: number): void => {
+    for (let i = Math.max(0, a); i < b && i < out.length; i++) if (out[i] !== "\n") out[i] = " ";
+  };
+  const lower = text.toLowerCase();
+  let last = 0;
+  for (const m of text.matchAll(/<script\b[^>]*>/gi)) {
+    const from = (m.index ?? 0) + m[0].length;
+    const to = lower.indexOf("</script", from);
+    blank(last, from);
+    last = to < 0 ? text.length : to;
+  }
+  blank(last, text.length);
+  return out.join("");
+}
+
+/** Blank JSX text nodes while keeping `{...}` expression containers executable. */
+function maskJsxText(text: string): string {
+  const out = text.split("");
+  for (const m of text.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
+    const start = (m.index ?? 0) + 1;
+    const content = m[1] ?? "";
+    let braces = 0;
+    for (let i = 0; i < content.length; i++) {
+      const ch = content[i] as string;
+      if (ch === "{") {
+        braces++;
+        continue;
+      }
+      if (ch === "}") {
+        if (braces > 0) braces--;
+        continue;
+      }
+      if (braces === 0) out[start + i] = ch === "\n" ? "\n" : " ";
+    }
+  }
+  return out.join("");
+}
+
+/** Masked code with non-executable markup text removed for HTML and JSX/TSX files. */
+function executableCode(path: string, text: string): string {
+  const code = maskStrings(text);
+  if (/\.html?$/i.test(path)) return scriptOnly(code);
+  if (/\.[jt]sx$/i.test(path)) return maskJsxText(code);
+  return code;
+}
+
 interface Block {
   start: number;
   end: number;
@@ -1393,8 +1442,8 @@ export const SCENE_RULES: Rule[] = [
         `Create the ${cls} once and pass it: const ${v} = new THREE.${cls}(); ${recv}.${method}( ${v} ); (not every frame, see alloc-in-loop).`;
       for (const f of ctx.three) {
         // same offsets as f.text: string contents blanked so a call written inside a string is not reported,
-        // and code inside a template's ${ ... } kept, because that code runs
-        const code = maskStrings(f.text);
+        // code inside a template's ${ ... } kept, because that code runs, and HTML/JSX markup text blanked
+        const code = executableCode(f.path, f.text);
         // a Box3 variable counts only in the file that creates it, and only when the constructor is real code
         const boxNames = new Set<string>();
         for (const m of code.matchAll(newRe("Box3"))) {
@@ -1525,7 +1574,16 @@ export const SCENE_RULES: Rule[] = [
           const cls = classScope(code, blocks, at);
           const inner = scopeAt(code, blocks, at);
           const loopScope = declaration && !isVar ? loopScopeAt(at) : undefined;
-          const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
+          const fnScope = functionScopeAt(at);
+          // an expression-bodied arrow class field has the class block as its innermost brace:
+          // writes inside it run only when the arrow is called, not during field initialization
+          const deferredInClassBody =
+            cls !== undefined &&
+            fnScope !== undefined &&
+            fnScope.start > cls.start &&
+            fnScope.end <= cls.end;
+          const inClassBody =
+            cls !== undefined && inner.start === cls.start && inner.end === cls.end && !deferredInClassBody;
           let scope: { start: number; end: number };
           let field = false;
           let init: "field" | "constructor" | undefined;

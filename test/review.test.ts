@@ -379,6 +379,42 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(after).map((f) => f.line)).toEqual([5]);
   });
 
+  it("ignores calls in HTML markup text but still checks script code", () => {
+    const html =
+      `<script type="module">\n` +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "mesh.getWorldPosition();\n" +
+      "</script>\n" +
+      "<p>mesh.getWorldPosition()</p>\n" +
+      "<pre>const box = new THREE.Box3(); box.getSize()</pre>\n";
+    const findings = reviewFiles({ "index.html": html }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("ignores calls in JSX text and checks JSX expression containers", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  const box = new THREE.Box3();\n" +
+      "  return <p>mesh.getWorldPosition() {box.getSize()}</p>;\n" +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([5]);
+  });
+
+  it("keeps writes inside expression-arrow class fields deferred", () => {
+    const body =
+      "class B {\n" +
+      "  box = { getSize: () => 1 };\n" +
+      "  reset = () => this.box = new THREE.Box3();\n" +
+      "  read() { return this.box.getSize(); }\n" +
+      "}\n" +
+      "new B().read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("reports the chained call on its own line, so disable-line covers it", () => {
     const chain = "const size = new THREE.Box3()\n  .setFromObject(mesh)\n  .getSize();\n";
     expect(hits(chain).map((f) => f.line)).toEqual([5]);
