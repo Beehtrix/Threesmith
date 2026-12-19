@@ -248,9 +248,24 @@ function skipSpace(code: string, j: number): number {
   return j;
 }
 
+/** Remove the TypeScript type parameter list that ends `text` (for example `unused<T>` -> `unused`). */
+function withoutTypeParameters(text: string): string {
+  if (!text.endsWith(">")) return text;
+  let depth = 0;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const c = text.charAt(i);
+    if (c === ">" && text.charAt(i - 1) !== "=") depth++;
+    else if (c === "<") {
+      depth--;
+      if (depth === 0) return text.slice(0, i);
+    }
+  }
+  return text;
+}
+
 /** True when `(` at `open` starts a function/method parameter list, not a call or control statement. */
 function isFunctionSignatureOpen(code: string, open: number): boolean {
-  const before = code.slice(Math.max(0, open - 180), open);
+  const before = withoutTypeParameters(code.slice(Math.max(0, open - 180), open));
   if (/\bfunction\s*\*?\s*(?:[\w$]+\s*)?$/.test(before)) return true;
   const m = /(?:^|[{};,\n])\s*(?:(?:public|private|protected|static|async|get|set|readonly|override|abstract|declare|accessor)\s+)*(?:\*\s*)?#?[\w$]+\s*$/.exec(before);
   if (m) {
@@ -528,6 +543,15 @@ function isStaticMethodBody(code: string, start: number): boolean {
   const open = parenBefore(code, start);
   if (open < 0) return false;
   return /\bstatic\s+(?:[\w$]+\s+)*[\w$]+\s*$/.test(code.slice(Math.max(0, open - 80), open));
+}
+
+/** True when `at` is inside an instance field initializer, which runs before the constructor body. */
+function inInstanceInitializer(code: string, blocks: Block[], at: number): boolean {
+  const cls = classScope(code, blocks, at);
+  if (!cls) return false;
+  const inner = scopeAt(code, blocks, at);
+  if (inner.start !== cls.start || inner.end !== cls.end) return false;
+  return !inStaticInitialization(code, blocks, at);
 }
 
 /** True when `at` is inside a static field initializer or `static { ... }` block of a class. */
@@ -1364,8 +1388,31 @@ export const SCENE_RULES: Rule[] = [
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
         const params = buildParamIndex(code, blocks);
-        const functionScopeAt = (at: number): Block | undefined =>
-          blocks.filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start)).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
+        const arrowScopes: Block[] = [];
+        for (const m of code.matchAll(/=>/g)) {
+          let j = (m.index ?? 0) + 2;
+          while (j < code.length && /\s/.test(code[j] as string)) j++;
+          if (code[j] === "{") continue;
+          arrowScopes.push(arrowBodyScope(code, blocks, j));
+        }
+        const destructuredLocals: { name: string; at: number; declAt: number; isVar: boolean }[] = [];
+        for (const m of code.matchAll(/(?<![\w$.])(const|let|var)\s+(?=[{\[])/g)) {
+          const declAt = m.index ?? 0;
+          const start = declAt + m[0].length;
+          const close = closeOf(code, start);
+          if (close < 0) continue;
+          const found = new Map<number, Block>();
+          registerBindingPattern(code, start, close + 1, { start: 0, end: code.length }, found);
+          for (const at of found.keys()) {
+            const name = /^[\w$]+/.exec(code.slice(at))?.[0];
+            if (name) destructuredLocals.push({ name, at, declAt, isVar: m[1] === "var" });
+          }
+        }
+        const functionScopeAt = (at: number): Block | undefined => {
+          const containers = blocks.filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start));
+          const arrows = arrowScopes.filter((b) => at >= b.start && at <= b.end);
+          return [...containers, ...arrows].sort((a, b) => a.end - a.start - (b.end - b.start))[0];
+        };
         const bindingsByName = new Map<string, BoxBinding[]>();
         const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false): void => {
           const key = (self ? "this." : "") + name;
@@ -1423,17 +1470,23 @@ export const SCENE_RULES: Rule[] = [
             const at = m.index ?? 0;
             if (params.ordinary.has(at)) addBinding(n, at, false, at + n.length, true);
           }
+          for (const d of destructuredLocals) {
+            if (d.name === n) addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar);
+          }
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length, true, m[1] === "var");
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
           for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
+          const initializerRead = inInstanceInitializer(code, blocks, at);
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
             if (at < b.start || at > b.end) continue;
             // a write inside a function or method body only applies where that function runs; it must not
             // override an enclosing-scope call merely because its source offset is earlier
             if (!b.field && b.fn && (at < b.fn.start || at > b.fn.end)) continue;
+            // a field initializer read runs before the constructor body, so a later constructor write does not apply
+            if (initializerRead && b.init === "constructor") continue;
             // an instance field or constructor write is initialized before any method runs; ordinary writes stay ordered
             if (!b.field && b.at > at) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;

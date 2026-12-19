@@ -175,6 +175,16 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings).toEqual([]);
   });
 
+  it("recognises generic parameter lists when locating function and method scopes", () => {
+    for (const src of [
+      "import * as THREE from 'three';\nconst box = { getSize: () => 1 };\nfunction unused<T>() { var box = new THREE.Box3(); }\nbox.getSize();\n",
+      "import * as THREE from 'three';\nconst box = { getSize: () => 1 };\nclass C { unused<T>() { var box = new THREE.Box3(); } }\nbox.getSize();\n",
+    ]) {
+      const findings = reviewFiles({ "main.ts": src }).findings.filter((f) => f.rule === "missing-target-arg");
+      expect(findings).toEqual([]);
+    }
+  });
+
   it("skips inline object return types before selecting the body", () => {
     const src = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nfunction read(box: { getSize(): number }): { value: number } { return { value: box.getSize() }; }\nread({ getSize: () => 1 });\n";
     const findings = reviewFiles({ "main.ts": src }).findings.filter((f) => f.rule === "missing-target-arg");
@@ -183,6 +193,11 @@ describe("missing-target-arg: strings and chained calls", () => {
 
   it("registers destructured parameters as shadowing bindings", () => {
     const body = "const box = new THREE.Box3();\nfunction read({box}) { return box.getSize(); }\nread({box: {getSize: () => 1}});\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("registers destructured local declarations as shadowing bindings", () => {
+    const body = "const box = new THREE.Box3();\nfunction read(value) { const { box } = value; return box.getSize(); }\nread({ box: { getSize: () => 1 } });\n";
     expect(hits(body)).toEqual([]);
   });
 
@@ -314,6 +329,11 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits("let box = { getSize: () => 1 };\nfunction reset() { box = new THREE.Box3(); box.getSize(); }\n").map((f) => f.line)).toEqual([4]);
   });
 
+  it("keeps an expression-arrow write from overriding an enclosing-scope call", () => {
+    const body = "let box = { getSize: () => 1 };\nconst reset = () => box = new THREE.Box3();\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("lets a method-local write override a field initializer", () => {
     const body = "class B {\n  box = new THREE.Box3();\n  read() { this.box = { getSize: () => 1 }; return this.box.getSize(); }\n}\nnew B().read();\n";
     expect(hits(body)).toEqual([]);
@@ -332,6 +352,13 @@ describe("missing-target-arg: strings and chained calls", () => {
     const body = "class B {\n  constructor() { this.box = { getSize: () => 1 }; }\n  box = new THREE.Box3();\n  read() { return this.box.getSize(); }\n}\nnew B().read();\n";
     expect(hits(body)).toEqual([]);
     expect(hits("class B {\n  constructor() { this.box = new THREE.Box3(); }\n  box = { getSize: () => 1 };\n  read() { return this.box.getSize(); }\n}\nnew B().read();\n").map((f) => f.line)).toEqual([6]);
+  });
+
+  it("keeps constructor writes out of earlier field-initializer reads", () => {
+    const body = "class B {\n  box = { getSize: () => 1 };\n  size = this.box.getSize();\n  constructor() { this.box = new THREE.Box3(); }\n}\nnew B();\n";
+    expect(hits(body)).toEqual([]);
+    const inverse = "class B {\n  box = new THREE.Box3();\n  size = this.box.getSize();\n  constructor() { this.box = { getSize: () => 1 }; }\n}\nnew B();\n";
+    expect(hits(inverse).map((f) => f.line)).toEqual([5]);
   });
 
   it("reports the chained call on its own line, so disable-line covers it", () => {
