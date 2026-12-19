@@ -155,31 +155,48 @@ function scopeAt(code: string, blocks: Block[], at: number): Block {
   return best ?? { start: 0, end: code.length };
 }
 
-/** The `for (...)` header containing `at`, if any: a `let`/`const` there lives for the loop only. */
-function forHeaderScope(code: string, blocks: Block[], at: number): Block | undefined {
+interface ForHeader {
+  open: number;
+  close: number;
+  scope: Block;
+}
+
+/** Every `for (...)` header and the scope of its loop, built in one pass: a `let`/`const` there lives for the loop only. */
+function forHeadersOf(code: string, blocks: Block[]): ForHeader[] {
+  const out: ForHeader[] = [];
   for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(/g)) {
     const open = (m.index ?? 0) + m[0].length - 1;
-    if (at <= open) break;
     const close = closeOf(code, open);
-    if (close < 0 || at >= close) continue;
+    if (close < 0) continue;
     let bodyStart = close + 1;
     while (bodyStart < code.length && /\s/.test(code[bodyStart] as string)) bodyStart++;
+    let scope: Block | undefined;
     if (code[bodyStart] === "{") {
       const body = blocks.find((b) => b.start === bodyStart);
-      if (body) return { start: open, end: body.end };
+      if (body) scope = { start: open, end: body.end };
     }
-    let depth = 0;
-    for (let i = bodyStart; i < code.length; i++) {
-      const c = code[i] as string;
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") {
-        if (depth === 0) return { start: open, end: i };
-        depth--;
-      } else if (depth === 0 && c === ";") return { start: open, end: i + 1 };
+    if (!scope) {
+      let depth = 0;
+      let end = code.length;
+      for (let i = bodyStart; i < code.length; i++) {
+        const c = code[i] as string;
+        if (c === "(" || c === "[" || c === "{") depth++;
+        else if (c === ")" || c === "]" || c === "}") {
+          if (depth === 0) {
+            end = i;
+            break;
+          }
+          depth--;
+        } else if (depth === 0 && c === ";") {
+          end = i + 1;
+          break;
+        }
+      }
+      scope = { start: open, end };
     }
-    return { start: open, end: code.length };
+    out.push({ open, close, scope });
   }
-  return undefined;
+  return out;
 }
 
 /** The class body around `at`, if there is one: a `this.` property outlives the constructor's block. */
@@ -1413,6 +1430,86 @@ export const SCENE_RULES: Rule[] = [
           const arrows = arrowScopes.filter((b) => at >= b.start && at <= b.end);
           return [...containers, ...arrows].sort((a, b) => a.end - a.start - (b.end - b.start))[0];
         };
+        const inActiveConstructor = (at: number): boolean => {
+          const containing = blocks.filter((b) => at > b.start && at < b.end).sort((a, b) => a.end - a.start - (b.end - b.start));
+          for (const b of containing) {
+            if (isConstructorBody(code, b.start)) return true;
+            if (isFunctionScopeBlock(code, b.start)) return false;
+          }
+          return false;
+        };
+        const forHeaders = forHeadersOf(code, blocks);
+        const loopScopeAt = (at: number): Block | undefined => {
+          for (const h of forHeaders) {
+            if (at > h.open && at < h.close) return h.scope;
+          }
+          return undefined;
+        };
+        type Site = { at: number; rhsAt: number; isVar: boolean };
+        type AssignSite = { at: number; rhsAt: number };
+        const paramSites = new Map<string, number[]>();
+        for (const at of [...params.ordinary.keys()].sort((a, b) => a - b)) {
+          const name = /^[\w$]+/.exec(code.slice(at))?.[0];
+          if (!name || !boxNames.has(name)) continue;
+          // keep the whole-word match the per-name scan used (a rest parameter starts after a dot)
+          if (at > 0 && /[\w$.]/.test(code[at - 1] as string)) continue;
+          if (/[\w$]/.test(code[at + name.length] ?? "")) continue;
+          const list = paramSites.get(name) ?? [];
+          list.push(at);
+          paramSites.set(name, list);
+        }
+        const destructuredByName = new Map<string, typeof destructuredLocals>();
+        for (const d of destructuredLocals) {
+          const list = destructuredByName.get(d.name) ?? [];
+          list.push(d);
+          destructuredByName.set(d.name, list);
+        }
+        const declSites: { name: string; at: number; rhsAt: number; isVar: boolean }[] = [];
+        for (const m of code.matchAll(/(?<![\w$.])(const|let|var)\s+([A-Za-z_$][\w$]*)\b[^=;\n]*=/g)) {
+          const name = m[2] as string;
+          if (!boxNames.has(name)) continue;
+          declSites.push({ name, at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length, isVar: m[1] === "var" });
+        }
+        for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(\s*(const|let|var)\s+([A-Za-z_$][\w$]*)\s+(?:of|in)\b/g)) {
+          const kind = m[1] as string;
+          const name = m[2] as string;
+          if (!boxNames.has(name)) continue;
+          const at = (m.index ?? 0) + m[0].indexOf(kind);
+          const nameAt = (m.index ?? 0) + m[0].indexOf(name);
+          declSites.push({ name, at, rhsAt: nameAt + name.length, isVar: kind === "var" });
+        }
+        declSites.sort((a, b) => a.at - b.at);
+        const declsByName = new Map<string, Site[]>();
+        for (const d of declSites) {
+          const list = declsByName.get(d.name) ?? [];
+          list.push({ at: d.at, rhsAt: d.rhsAt, isVar: d.isVar });
+          declsByName.set(d.name, list);
+        }
+        const assignsByName = new Map<string, AssignSite[]>();
+        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?![=>])/g)) {
+          const name = m[1] as string;
+          if (!boxNames.has(name)) continue;
+          const list = assignsByName.get(name) ?? [];
+          list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length });
+          assignsByName.set(name, list);
+        }
+        const thisAssignsByName = new Map<string, AssignSite[]>();
+        for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*=(?![=>])/g)) {
+          const name = m[1] as string;
+          if (!boxNames.has(name)) continue;
+          const list = thisAssignsByName.get(name) ?? [];
+          list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length });
+          thisAssignsByName.set(name, list);
+        }
+        const callsByName = new Map<string, { index: number; self: boolean; method: string; at: number }[]>();
+        for (const m of code.matchAll(/(?<![\w$.])(this\.)?([A-Za-z_$][\w$]*)\s*\.\s*(getSize|getCenter)\s*\(\s*\)/g)) {
+          const name = m[2] as string;
+          if (!boxNames.has(name)) continue;
+          const method = m[3] as string;
+          const list = callsByName.get(name) ?? [];
+          list.push({ index: m.index ?? 0, self: Boolean(m[1]), method, at: (m.index ?? 0) + m[0].lastIndexOf(method) });
+          callsByName.set(name, list);
+        }
         const bindingsByName = new Map<string, BoxBinding[]>();
         const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false): void => {
           const key = (self ? "this." : "") + name;
@@ -1427,7 +1524,7 @@ export const SCENE_RULES: Rule[] = [
           const paramScope = self ? undefined : parameterScopeAt(params, at);
           const cls = classScope(code, blocks, at);
           const inner = scopeAt(code, blocks, at);
-          const loopScope = declaration && !isVar ? forHeaderScope(code, blocks, at) : undefined;
+          const loopScope = declaration && !isVar ? loopScopeAt(at) : undefined;
           const inClassBody = cls !== undefined && inner.start === cls.start && inner.end === cls.end;
           let scope: { start: number; end: number };
           let field = false;
@@ -1466,20 +1563,16 @@ export const SCENE_RULES: Rule[] = [
           bindingsByName.set(key, list);
         };
         for (const n of boxNames) {
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}(?![\w$])`, "g"))) {
-            const at = m.index ?? 0;
-            if (params.ordinary.has(at)) addBinding(n, at, false, at + n.length, true);
-          }
-          for (const d of destructuredLocals) {
-            if (d.name === n) addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar);
-          }
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length, true, m[1] === "var");
-          for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);
-          for (const m of code.matchAll(new RegExp(String.raw`\bthis\.${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, true, (m.index ?? 0) + m[0].length);
+          for (const at of paramSites.get(n) ?? []) addBinding(n, at, false, at + n.length, true);
+          for (const d of destructuredByName.get(n) ?? []) addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar);
+          for (const d of declsByName.get(n) ?? []) addBinding(n, d.at, false, d.rhsAt, true, d.isVar);
+          for (const a of assignsByName.get(n) ?? []) addBinding(n, a.at, false, a.rhsAt);
+          for (const a of thisAssignsByName.get(n) ?? []) addBinding(n, a.at, true, a.rhsAt);
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
           const initializerRead = inInstanceInitializer(code, blocks, at);
+          const constructorRead = inActiveConstructor(at);
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
             if (at < b.start || at > b.end) continue;
             // a write inside a function or method body only applies where that function runs; it must not
@@ -1487,6 +1580,8 @@ export const SCENE_RULES: Rule[] = [
             if (!b.field && b.fn && (at < b.fn.start || at > b.fn.end)) continue;
             // a field initializer read runs before the constructor body, so a later constructor write does not apply
             if (initializerRead && b.init === "constructor") continue;
+            // a read inside the active constructor runs before a later assignment in that constructor
+            if (constructorRead && b.init === "constructor" && b.at > at) continue;
             // an instance field or constructor write is initialized before any method runs; ordinary writes stay ordered
             if (!b.field && b.at > at) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
@@ -1509,14 +1604,10 @@ export const SCENE_RULES: Rule[] = [
         // Box3 getSize / getCenter are common names, so only on a receiver known to be a Box3
         const box = (method: string, recv: string, at: number): void => report(f, at, { fix: fixFor(method, recv, "Vector3", method === "getSize" ? "_size" : "_center") });
         for (const n of boxNames) {
-          const re = new RegExp(String.raw`(?<![\w$.])(this\.)?${esc(n)}\s*\.\s*(getSize|getCenter)${noArgs}`, "g");
-          for (const m of code.matchAll(re)) {
-            // at the method, not the receiver: the line, and the inline disable comments, belong to the call
-            const at = (m.index ?? 0) + m[0].lastIndexOf(m[2] as string);
-            const self = Boolean(m[1]);
+          for (const c of callsByName.get(n) ?? []) {
             // a nested object's own method rebinds `this`, so a class field only applies where `this` is the instance
-            if (self && !thisIsInstance(code, blocks, m.index ?? 0)) continue;
-            if (resolveBox(n, m.index ?? 0, self)?.box) box(m[2] as string, n, at);
+            if (c.self && !thisIsInstance(code, blocks, c.index)) continue;
+            if (resolveBox(n, c.index, c.self)?.box) box(c.method, n, c.at);
           }
         }
         // new Box3( ... ).setFromObject( x ).getSize()

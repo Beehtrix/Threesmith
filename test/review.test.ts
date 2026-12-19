@@ -348,6 +348,13 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits("for (var box = new THREE.Box3(); false;) {}\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
   });
 
+  it("registers for-of iteration bindings in the loop scope", () => {
+    const body = "const box = new THREE.Box3();\nconst panels = [{ getSize() { return 1; } }];\nfor (const box of panels) {\n  box.getSize();\n}\n";
+    expect(hits(body)).toEqual([]);
+    const after = "const box = new THREE.Box3();\nconst panels = [{ getSize() { return 1; } }];\nfor (const box of panels) {\n  box.getSize();\n}\nbox.getSize();\n";
+    expect(hits(after).map((f) => f.line)).toEqual([8]);
+  });
+
   it("lets a constructor write win over a field initializer regardless of textual order", () => {
     const body = "class B {\n  constructor() { this.box = { getSize: () => 1 }; }\n  box = new THREE.Box3();\n  read() { return this.box.getSize(); }\n}\nnew B().read();\n";
     expect(hits(body)).toEqual([]);
@@ -359,6 +366,17 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
     const inverse = "class B {\n  box = new THREE.Box3();\n  size = this.box.getSize();\n  constructor() { this.box = { getSize: () => 1 }; }\n}\nnew B();\n";
     expect(hits(inverse).map((f) => f.line)).toEqual([5]);
+  });
+
+  it("keeps a later constructor write out of an earlier constructor read", () => {
+    const body =
+      "class B {\n" +
+      "  box = { getSize: () => 1 };\n" +
+      "  constructor() { this.size = this.box.getSize(); this.box = new THREE.Box3(); }\n" +
+      "}\nnew B();\n";
+    expect(hits(body)).toEqual([]);
+    const after = "class B {\n  box = { getSize: () => 1 };\n  constructor() { this.box = new THREE.Box3(); this.size = this.box.getSize(); }\n}\nnew B();\n";
+    expect(hits(after).map((f) => f.line)).toEqual([5]);
   });
 
   it("reports the chained call on its own line, so disable-line covers it", () => {
