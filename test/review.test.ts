@@ -175,6 +175,27 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings).toEqual([]);
   });
 
+  it("skips inline object return types before selecting the body", () => {
+    const src = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nfunction read(box: { getSize(): number }): { value: number } { return { value: box.getSize() }; }\nread({ getSize: () => 1 });\n";
+    const findings = reviewFiles({ "main.ts": src }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("registers destructured parameters as shadowing bindings", () => {
+    const body = "const box = new THREE.Box3();\nfunction read({box}) { return box.getSize(); }\nread({box: {getSize: () => 1}});\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("ends expression-arrow scopes at automatic semicolon boundaries", () => {
+    const body = "const box = new THREE.Box3()\nconst read = box => box.getSize()\nbox.getSize()\n";
+    expect(hits(body).map((f) => f.line)).toEqual([5]);
+  });
+
+  it("does not treat a ternary call as a function signature", () => {
+    const body = "const box = new THREE.Box3();\nconst result = false ? Object(box) : { size: box.getSize() };\n";
+    expect(hits(body).map((f) => f.line)).toEqual([4]);
+  });
+
   it("excludes static initialization from instance binding lookup", () => {
     const body = "class B { box = new THREE.Box3(); static box = { getSize: () => 1 }; static value = this.box.getSize(); }\n";
     expect(hits(body)).toEqual([]);
