@@ -59,6 +59,20 @@ function maskStrings(text: string): string {
       continue;
     }
     if (c === "/") {
+      if (text[i + 1] === "/") {
+        const start = i;
+        while (i < text.length && text[i] !== "\n") i++;
+        for (let j = start; j < i; j++) out.push(" ");
+        continue;
+      }
+      if (text[i + 1] === "*") {
+        const start = i;
+        const close = text.indexOf("*/", i + 2);
+        const end = close < 0 ? text.length : close + 2;
+        for (let j = start; j < end; j++) out.push(blank(text[j] as string));
+        i = end;
+        continue;
+      }
       // a regular expression literal is not code either: a quote or a backtick inside one opens no string or
       // template, and a call spelled inside one is not a call
       const end = regexEnd(text, i, regexes);
@@ -179,80 +193,130 @@ function classScope(code: string, blocks: Block[], at: number): Block | undefine
   return best;
 }
 
-/** The `(` of the parameter list containing `at`, or -1 when `at` is not in one. */
-function parameterOpen(code: string, at: number): number {
-  let depth = 0;
-  for (let i = at - 1; i >= 0; i--) {
-    const c = code[i];
-    if (c === ")") depth++;
-    else if (c === "(") {
-      if (depth > 0) {
-        depth--;
-        continue;
-      }
-      const close = closeOf(code, i);
-      if (close < 0 || !/^\s*(?:=>|\{)/.test(code.slice(close + 1))) return -1;
-      // `if (`, `while (` and friends are control flow, not parameter lists
-      return /\b(?:if|while|for|switch|catch|with)\s*$/.test(code.slice(Math.max(0, i - 20), i)) ? -1 : i;
-    }
-  }
-  return -1;
+interface ParamRange {
+  open: number;
+  close: number;
+  scope: Block;
 }
 
-/** The body block that owns the parameter list containing `at`, if there is one. */
-function parameterScope(code: string, blocks: Block[], at: number): Block | undefined {
-  const open = parameterOpen(code, at);
-  if (open < 0) return undefined;
-  const close = closeOf(code, open);
-  if (close < 0) return undefined;
-  const arrow = /^\s*=>\s*/.exec(code.slice(close + 1));
-  if (arrow) {
-    const bodyStart = close + 1 + arrow[0].length;
-    if (code[bodyStart] === "{") return blocks.find((b) => b.start === bodyStart);
-    let depth = 0;
-    let end = code.length;
-    for (let i = bodyStart; i < code.length; i++) {
-      const c = code[i];
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") {
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-        depth--;
-      } else if ((c === ";" || c === ",") && depth === 0) {
+interface ParamIndex {
+  ranges: ParamRange[];
+  ordinary: Map<number, Block>;
+}
+
+/** The scope of an arrow's body that starts at `bodyStart`: its block or its expression. */
+function arrowBodyScope(code: string, blocks: Block[], bodyStart: number): Block {
+  if (code[bodyStart] === "{") return blocks.find((b) => b.start === bodyStart) ?? { start: bodyStart, end: bodyStart };
+  let depth = 0;
+  let end = code.length;
+  for (let i = bodyStart; i < code.length; i++) {
+    const c = code[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") {
+      if (depth === 0) {
         end = i;
         break;
       }
+      depth--;
+    } else if ((c === ";" || c === ",") && depth === 0) {
+      end = i;
+      break;
     }
-    return { start: bodyStart, end };
   }
-  const brace = code.indexOf("{", close + 1);
-  return brace < 0 ? undefined : blocks.find((b) => b.start === brace);
+  return { start: bodyStart, end };
 }
 
-/** True when `at` is a top-level parameter name with no default: it shadows an outer name in the body. */
-function isOrdinaryParameter(code: string, at: number): boolean {
-  const open = parameterOpen(code, at);
-  if (open < 0) return false;
-  const close = closeOf(code, open);
-  if (close < 0 || at <= open || at >= close) return false;
+/** The body after a parameter list, allowing a return-type annotation before `=>` or `{`. */
+function bodyAfterParen(code: string, close: number): { arrow: boolean; start: number } | undefined {
+  let j = close + 1;
+  while (j < code.length && /\s/.test(code[j] as string)) j++;
+  if (code.startsWith("=>", j)) {
+    j += 2;
+    while (j < code.length && /\s/.test(code[j] as string)) j++;
+    return { arrow: true, start: j };
+  }
+  if (code[j] === "{") return { arrow: false, start: j };
+  if (code[j] !== ":") return undefined;
+  j++;
   let depth = 0;
-  let segStart = open + 1;
-  for (let i = open + 1; i <= close; i++) {
-    const c = code[i];
-    if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") depth--;
-    if (i === close || (c === "," && depth === 0)) {
-      const seg = code.slice(segStart, i);
-      const m = /^\s*(?:\.\.\.)?([\w$]+)/.exec(seg);
-      if (m && at === segStart + m[0].length - m[1]!.length) {
-        return !code.slice(at + m[1]!.length, i).trimStart().startsWith("=");
+  for (; j < code.length && j < close + 300; j++) {
+    const c = code[j] as string;
+    if (c === "(" || c === "[" || c === "<") {
+      depth++;
+      continue;
+    }
+    if (c === ")" || c === "]" || c === ">") {
+      if (depth === 0) return undefined;
+      depth--;
+      continue;
+    }
+    if (depth > 0) {
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+      continue;
+    }
+    if (code.startsWith("=>", j)) {
+      j += 2;
+      while (j < code.length && /\s/.test(code[j] as string)) j++;
+      return { arrow: true, start: j };
+    }
+    if (c === "{") return { arrow: false, start: j };
+    if (c === ";") return undefined;
+  }
+  return undefined;
+}
+
+/** Parameter lists and ordinary parameters of one masked source, built in one pass. */
+function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
+  const ranges: ParamRange[] = [];
+  const ordinary = new Map<number, Block>();
+  for (const m of code.matchAll(/\(/g)) {
+    const open = m.index ?? 0;
+    const before = code.slice(Math.max(0, open - 20), open);
+    if (/\b(?:if|while|for(?:\s+await)?|switch|catch|with)\s*$/.test(before)) continue;
+    const close = closeOf(code, open);
+    if (close < 0) continue;
+    const body = bodyAfterParen(code, close);
+    if (!body) continue;
+    const scope = body.arrow ? arrowBodyScope(code, blocks, body.start) : blocks.find((b) => b.start === body.start);
+    if (!scope) continue;
+    ranges.push({ open, close, scope });
+    let depth = 0;
+    let segStart = open + 1;
+    for (let i = open + 1; i <= close; i++) {
+      const c = code[i];
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") depth--;
+      if (i === close || (c === "," && depth === 0)) {
+        const seg = code.slice(segStart, i);
+        const pm = /^\s*(?:\.\.\.)?([\w$]+)/.exec(seg);
+        if (pm) {
+          const at = segStart + pm[0].length - pm[1]!.length;
+          if (!/^\s*=/.test(seg.slice(pm[0].length))) ordinary.set(at, scope);
+        }
+        segStart = i + 1;
       }
-      segStart = i + 1;
     }
   }
-  return false;
+  for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>/g)) {
+    const identAt = m.index ?? 0;
+    let j = identAt + m[0].length;
+    while (j < code.length && /\s/.test(code[j] as string)) j++;
+    ordinary.set(identAt, arrowBodyScope(code, blocks, j));
+  }
+  return { ranges, ordinary };
+}
+
+/** The function-body scope of a parameter list that contains `at`, if one does. */
+function parameterScopeAt(index: ParamIndex, at: number): Block | undefined {
+  const direct = index.ordinary.get(at);
+  if (direct) return direct;
+  let best: ParamRange | undefined;
+  for (const r of index.ranges) {
+    if (at <= r.open || at >= r.close) continue;
+    if (!best || r.close - r.open < best.close - best.open) best = r;
+  }
+  return best?.scope;
 }
 
 /** True when the block at `start` is a function body, including an arrow body (which scopes `var`). */
@@ -269,11 +333,20 @@ function varScope(code: string, blocks: Block[], at: number): Block {
   return containing[0] ?? { start: 0, end: code.length };
 }
 
-/** The `(` matching the `)` that ends just before `start`, or -1. */
+/** The `(` matching the `)` that ends just before `start` (allowing a return type annotation), or -1. */
 function parenBefore(code: string, start: number): number {
   let i = start - 1;
   while (i >= 0 && /\s/.test(code.charAt(i))) i--;
-  if (code.charAt(i) !== ")") return -1;
+  if (code.charAt(i) !== ")") {
+    let k = i;
+    while (k >= 0 && code.charAt(k) !== ")" && k > i - 200) {
+      const c = code.charAt(k);
+      if (!/[A-Za-z0-9_$.\s:<>\[\]|&?,'"(){}]/.test(c)) return -1;
+      k--;
+    }
+    if (k < 0 || code.charAt(k) !== ")" || !/^\s*:/.test(code.slice(k + 1, i + 1))) return -1;
+    i = k;
+  }
   let depth = 0;
   for (; i >= 0; i--) {
     if (code.charAt(i) === ")") depth++;
@@ -305,6 +378,26 @@ function isStaticMethodBody(code: string, start: number): boolean {
   return /\bstatic\s+(?:[\w$]+\s+)*[\w$]+\s*$/.test(code.slice(Math.max(0, open - 80), open));
 }
 
+/** True when `at` is inside a static field initializer or `static { ... }` block of a class. */
+function inStaticInitialization(code: string, blocks: Block[], at: number): boolean {
+  for (const b of blocks) {
+    if (at > b.start && at < b.end && /\bstatic\s*$/.test(code.slice(Math.max(0, b.start - 20), b.start))) return true;
+  }
+  const cls = classScope(code, blocks, at);
+  if (!cls) return false;
+  let depth = 0;
+  let memberStart = cls.start + 1;
+  for (let i = cls.start + 1; i < at; i++) {
+    const c = code[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") {
+      depth--;
+      if (c === "}" && depth === 0) memberStart = i + 1;
+    } else if (c === ";" && depth === 0) memberStart = i + 1;
+  }
+  return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*static\b/.test(code.slice(memberStart, at));
+}
+
 /** True when a `this.` at `at` still refers to the instance: not inside an object's own method. */
 function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
   const enclosing = blocks.filter((b) => at > b.start && at < b.end).sort((a, b) => a.end - a.start - (b.end - b.start));
@@ -315,6 +408,7 @@ function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
     const parent = blocks.filter((p) => p.start < b.start && p.end > b.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
     return Boolean(parent && /\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, parent.start - 200), parent.start)));
   }
+  if (inStaticInitialization(code, blocks, at)) return false;
   return true;
 }
 
@@ -1117,6 +1211,7 @@ export const SCENE_RULES: Rule[] = [
         // each name is only a Box3 where its own binding says so: a Box3 in one function must not make an
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
+        const params = buildParamIndex(code, blocks);
         const functionScopeAt = (at: number): Block | undefined =>
           blocks.filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start)).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
         const bindingsByName = new Map<string, BoxBinding[]>();
@@ -1130,7 +1225,7 @@ export const SCENE_RULES: Rule[] = [
           const isBox = /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
           // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
           // overwrite the outer binding
-          const paramScope = self ? undefined : parameterScope(code, blocks, at);
+          const paramScope = self ? undefined : parameterScopeAt(params, at);
           const cls = classScope(code, blocks, at);
           const inner = scopeAt(code, blocks, at);
           const loopScope = declaration && !isVar ? forHeaderScope(code, blocks, at) : undefined;
@@ -1174,7 +1269,7 @@ export const SCENE_RULES: Rule[] = [
         for (const n of boxNames) {
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}(?![\w$])`, "g"))) {
             const at = m.index ?? 0;
-            if (isOrdinaryParameter(code, at)) addBinding(n, at, false, at + n.length, true);
+            if (params.ordinary.has(at)) addBinding(n, at, false, at + n.length, true);
           }
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])(const|let|var)\s+${esc(n)}\b[^=;\n]*=`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length, true, m[1] === "var");
           for (const m of code.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(n)}\s*=(?![=>])`, "g"))) addBinding(n, m.index ?? 0, false, (m.index ?? 0) + m[0].length);

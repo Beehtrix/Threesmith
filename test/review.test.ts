@@ -160,6 +160,27 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits('const label = `at ${"mesh.getWorldPosition()"}`;\nconsole.log(label);\n')).toEqual([]);
   });
 
+  it("masks comments inside template interpolation code", () => {
+    expect(hits("const text = `${1 /* mesh.getWorldPosition() */}`;\nconsole.log(text);\n")).toEqual([]);
+  });
+
+  it("registers unparenthesized arrow parameters as bindings", () => {
+    expect(hits("const box = new THREE.Box3();\nconst read = box => box.getSize();\nread({ getSize: () => 1 });\n")).toEqual([]);
+  });
+
+  it("recognises return annotations when locating function scopes", () => {
+    const findings = reviewFiles({
+      "main.ts": "import * as THREE from 'three';\nconst box = { getSize: () => 1 };\nfunction unused(): void { var box = new THREE.Box3(); }\nbox.getSize();\n",
+    }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("excludes static initialization from instance binding lookup", () => {
+    const body = "class B { box = new THREE.Box3(); static box = { getSize: () => 1 }; static value = this.box.getSize(); }\n";
+    expect(hits(body)).toEqual([]);
+    expect(hits("class B { box = new THREE.Box3(); static { const x = this.box.getSize(); } }\n")).toEqual([]);
+  });
+
   it("ignores a Box3 constructor example inside a string", () => {
     expect(hits('const example = "const box = new THREE.Box3()";\nconst box = { getSize() { return 1; } };\nbox.getSize();\nconsole.log(example);\n')).toEqual([]);
   });
