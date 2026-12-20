@@ -182,29 +182,37 @@ function isJsxTagCloseAt(text: string, close: number): boolean {
 
 /** Blank JSX text nodes while keeping `{...}` expression containers executable. */
 function maskJsxText(text: string): string {
-  const out = text.split("");
-  const jsMasked = maskStrings(text);
-  for (const m of text.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
-    const close = m.index ?? 0;
-    if (jsMasked[close] !== ">") continue;
-    if (!isJsxTagCloseAt(text, close)) continue;
-    const start = close + 1;
-    const content = m[1] ?? "";
-    let braces = 0;
-    for (let i = 0; i < content.length; i++) {
-      const ch = content[i] as string;
-      if (ch === "{") {
-        braces++;
-        continue;
+  let current = text;
+  for (;;) {
+    const jsMasked = maskStrings(current);
+    const out = current.split("");
+    let changed = false;
+    for (const m of current.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
+      const close = m.index ?? 0;
+      if (jsMasked[close] !== ">") continue;
+      if (!isJsxTagCloseAt(current, close)) continue;
+      const start = close + 1;
+      const content = m[1] ?? "";
+      let braces = 0;
+      for (let i = 0; i < content.length; i++) {
+        const ch = content[i] as string;
+        if (ch === "{") {
+          braces++;
+          continue;
+        }
+        if (ch === "}") {
+          if (braces > 0) braces--;
+          continue;
+        }
+        if (braces === 0 && ch !== "\n" && out[start + i] !== " ") {
+          out[start + i] = " ";
+          changed = true;
+        }
       }
-      if (ch === "}") {
-        if (braces > 0) braces--;
-        continue;
-      }
-      if (braces === 0) out[start + i] = ch === "\n" ? "\n" : " ";
     }
+    current = out.join("");
+    if (!changed) return current;
   }
-  return out.join("");
 }
 
 /** Masked code with non-executable markup text removed for HTML and JSX/TSX files. */
@@ -686,7 +694,7 @@ function isFunctionScopeBlock(code: string, start: number): boolean {
 /** The nearest function body around `at`, or the file: where a `var` binding lives. */
 function varScope(code: string, blocks: Block[], at: number): Block {
   const containing = blocks
-    .filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start))
+    .filter((b) => at > b.start && at < b.end && (isFunctionScopeBlock(code, b.start) || isStaticBlock(code, b.start)))
     .sort((a, b) => a.end - a.start - (b.end - b.start));
   return containing[0] ?? { start: 0, end: code.length };
 }
@@ -729,11 +737,17 @@ function isConstructorBody(code: string, start: number): boolean {
   return open >= 0 && /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 20), open));
 }
 
+/** True when a `{` at `start` opens a class `static { ... }` block. */
+function isStaticBlock(code: string, start: number): boolean {
+  return /\bstatic\s*$/.test(code.slice(Math.max(0, start - 20), start));
+}
+
 /** True when the method body at `start` is `static`: its `this` is the constructor, not the instance. */
 function isStaticMethodBody(code: string, start: number): boolean {
   const open = parenBefore(code, start);
   if (open < 0) return false;
-  return /\bstatic\s+(?:[\w$]+\s+)*[\w$]+\s*$/.test(code.slice(Math.max(0, open - 80), open));
+  const key = String.raw`(?:\[[^\[\]\n]+\]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#?[\w$]+)`;
+  return new RegExp(String.raw`\bstatic\s+(?:(?:async|get|set|override|public|private|protected)\s+)*${key}\s*$`).test(code.slice(Math.max(0, open - 120), open));
 }
 
 /** True when `at` is inside an instance field initializer, which runs before the constructor body. */
@@ -749,7 +763,7 @@ function inInstanceInitializer(code: string, blocks: Block[], at: number, arrowS
 /** True when `at` is inside a static field initializer or `static { ... }` block of a class. */
 function inStaticInitialization(code: string, blocks: Block[], at: number): boolean {
   for (const b of blocks) {
-    if (at > b.start && at < b.end && /\bstatic\s*$/.test(code.slice(Math.max(0, b.start - 20), b.start))) return true;
+    if (at > b.start && at < b.end && isStaticBlock(code, b.start)) return true;
   }
   const cls = classScope(code, blocks, at);
   if (!cls) return false;
@@ -1670,7 +1684,7 @@ export const SCENE_RULES: Rule[] = [
           return undefined;
         };
         type Site = { at: number; rhsAt: number; isVar: boolean };
-        type AssignSite = { at: number; rhsAt: number };
+        type AssignSite = { at: number; rhsAt: number; op: string };
         const paramSites = new Map<string, number[]>();
         for (const at of [...params.ordinary.keys()].sort((a, b) => a - b)) {
           const name = /^[\w$]+/.exec(code.slice(at))?.[0];
@@ -1705,11 +1719,11 @@ export const SCENE_RULES: Rule[] = [
           declsByName.set(d.name, list);
         }
         const assignsByName = new Map<string, AssignSite[]>();
-        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:&&=|\|\|=|\?\?=|=(?![=>]))/g)) {
+        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const list = assignsByName.get(name) ?? [];
-          list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length });
+          list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length, op: m[2] as string });
           assignsByName.set(name, list);
         }
         const destructuredAssignsByName = new Map<string, { at: number }[]>();
@@ -1727,11 +1741,11 @@ export const SCENE_RULES: Rule[] = [
           catchByName.set(c.name, list);
         }
         const thisAssignsByName = new Map<string, AssignSite[]>();
-        for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*(?:&&=|\|\|=|\?\?=|=(?![=>]))/g)) {
+        for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const list = thisAssignsByName.get(name) ?? [];
-          list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length });
+          list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length, op: m[2] as string });
           thisAssignsByName.set(name, list);
         }
         const callsByName = new Map<string, { index: number; self: boolean; method: string; at: number }[]>();
@@ -1744,14 +1758,14 @@ export const SCENE_RULES: Rule[] = [
           callsByName.set(name, list);
         }
         const bindingsByName = new Map<string, BoxBinding[]>();
-        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false, fixedScope?: Block): void => {
+        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false, fixedScope?: Block, op = "="): void => {
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
           // only the assignment's own value decides: in semicolon-free source a later `new Box3()` in the next
           // statement must not turn this binding into one
           const rhs = code.slice(rhsAt, rhsAt + 200).trimStart();
-          const isBox = /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
+          const isBox = op === "=" && /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
           // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
           // overwrite the outer binding
           const paramScope = self ? undefined : parameterScopeAt(params, at);
@@ -1809,10 +1823,10 @@ export const SCENE_RULES: Rule[] = [
           for (const at of paramSites.get(n) ?? []) addBinding(n, at, false, at + n.length, true);
           for (const d of destructuredByName.get(n) ?? []) addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar);
           for (const d of declsByName.get(n) ?? []) addBinding(n, d.at, false, d.rhsAt, true, d.isVar);
-          for (const a of assignsByName.get(n) ?? []) addBinding(n, a.at, false, a.rhsAt);
-          for (const a of destructuredAssignsByName.get(n) ?? []) addBinding(n, a.at, false, a.at + n.length);
           for (const c of catchByName.get(n) ?? []) addBinding(n, c.at, false, c.at + n.length, true, false, c.scope);
-          for (const a of thisAssignsByName.get(n) ?? []) addBinding(n, a.at, true, a.rhsAt);
+          for (const a of assignsByName.get(n) ?? []) addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op);
+          for (const a of destructuredAssignsByName.get(n) ?? []) addBinding(n, a.at, false, a.at + n.length);
+          for (const a of thisAssignsByName.get(n) ?? []) addBinding(n, a.at, true, a.rhsAt, false, false, undefined, a.op);
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
@@ -1826,6 +1840,8 @@ export const SCENE_RULES: Rule[] = [
             if (!b.field && b.fn && (at < b.fn.start || at > b.fn.end)) continue;
             // a field initializer read runs before the constructor body, so a later constructor write does not apply
             if (initializerRead && b.init === "constructor") continue;
+            // field initializers run in source order, so a later field initializer write has not run yet
+            if (initializerRead && b.init === "field" && b.at > at) continue;
             // a read inside the active constructor runs before a later assignment in that constructor
             if (constructorRead && b.init === "constructor" && b.at > at) continue;
             // source order only decides when the write and read run in the same execution context; a captured

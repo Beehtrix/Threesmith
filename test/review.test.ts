@@ -570,6 +570,53 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(chain).map((f) => f.line)).toEqual([5]);
     expect(hits("const size = new THREE.Box3()\n  .setFromObject(mesh)\n  .getSize(); // threesmith-disable-line\n")).toEqual([]);
   });
+
+  it("registers catch bindings before resolving their assignments", () => {
+    const body =
+      "let box = { getSize: () => 1 };\n" +
+      "try { throw null; } catch (box) { box = new THREE.Box3(); }\n" +
+      "box.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("masks later same-line JSX text siblings after an apostrophe", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = <><p>Player's position</p><p>mesh.getWorldPosition()</p></>;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("does not promote receivers from skipped logical assignments", () => {
+    for (const body of [
+      "let box = new THREE.Box3();\nbox = { getSize: () => 1 };\nbox ||= new THREE.Box3();\nbox.getSize();\n",
+      "let box = new THREE.Box3();\nbox = { getSize: () => 1 };\nbox ??= new THREE.Box3();\nbox.getSize();\n",
+    ]) {
+      expect(hits(body)).toEqual([]);
+    }
+  });
+
+  it("preserves source order between eager field-initializer writes", () => {
+    const body =
+      "class B { box = { getSize: () => 1 }; size = this.box.getSize(); reset = this.box = new THREE.Box3(); }\n" +
+      "new B();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("recognizes computed and quoted static method keys", () => {
+    for (const body of [
+      'class B { box = new THREE.Box3(); static box = { getSize: () => 1 }; static ["read"]() { return this.box.getSize(); } }\nB.read();\n',
+      "class B { box = new THREE.Box3(); static box = { getSize: () => 1 }; static 'read'() { return this.box.getSize(); } }\nB.read();\n",
+    ]) {
+      expect(hits(body)).toEqual([]);
+    }
+  });
+
+  it("gives static blocks their own var-declaration scope", () => {
+    expect(hits("const box = { getSize: () => 1 };\nclass B { static { var box = new THREE.Box3(); } }\nbox.getSize();\n")).toEqual([]);
+    expect(hits("let box = new THREE.Box3();\nclass B { static { box = { getSize: () => 1 }; } }\nbox.getSize();\n")).toEqual([]);
+  });
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
