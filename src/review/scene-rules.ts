@@ -143,11 +143,50 @@ function scriptOnly(text: string): string {
   return out.join("");
 }
 
+/** End of a JSX tag starting at `start` (the `<`), or -1 when it is not a tag. */
+function jsxTagEnd(text: string, start: number): number {
+  let i = start + 1;
+  if (text[i] === "/") i++;
+  if (text[i] === ">") return i + 1;
+  if (!/[A-Za-z_$]/.test(text[i] ?? "")) return -1;
+  i++;
+  let braces = 0;
+  while (i < text.length) {
+    const c = text[i] as string;
+    if (c === "{") {
+      braces++;
+      i++;
+      continue;
+    }
+    if (c === "}") {
+      if (braces === 0) return -1;
+      braces--;
+      i++;
+      continue;
+    }
+    if (braces === 0 && c === ">") return i + 1;
+    if (braces === 0 && (c === "<" || c === ";")) return -1;
+    i++;
+  }
+  return -1;
+}
+
+/** True when `close` is the `>` that ends a real JSX tag ending there. */
+function isJsxTagCloseAt(text: string, close: number): boolean {
+  for (let start = close - 1; start >= 0 && start >= close - 1000; start--) {
+    if (text[start] !== "<") continue;
+    if (jsxTagEnd(text, start) === close + 1) return true;
+  }
+  return false;
+}
+
 /** Blank JSX text nodes while keeping `{...}` expression containers executable. */
 function maskJsxText(text: string): string {
   const out = text.split("");
   for (const m of text.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
-    const start = (m.index ?? 0) + 1;
+    const close = m.index ?? 0;
+    if (!isJsxTagCloseAt(text, close)) continue;
+    const start = close + 1;
     const content = m[1] ?? "";
     let braces = 0;
     for (let i = 0; i < content.length; i++) {
@@ -248,12 +287,17 @@ function forHeadersOf(code: string, blocks: Block[]): ForHeader[] {
   return out;
 }
 
+/** True when the block at `start` is a named or anonymous class body. */
+function isClassBlock(code: string, start: number): boolean {
+  return /(?:^|[^\w$.])class\b[^{};]*$/.test(code.slice(Math.max(0, start - 200), start));
+}
+
 /** The class body around `at`, if there is one: a `this.` property outlives the constructor's block. */
 function classScope(code: string, blocks: Block[], at: number): Block | undefined {
   let best: Block | undefined;
   for (const b of blocks) {
     if (at <= b.start || at >= b.end) continue;
-    if (!/\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, b.start - 200), b.start))) continue;
+    if (!isClassBlock(code, b.start)) continue;
     if (!best || b.end - b.start < best.end - best.start) best = b;
   }
   return best;
@@ -612,9 +656,10 @@ function isStaticMethodBody(code: string, start: number): boolean {
 }
 
 /** True when `at` is inside an instance field initializer, which runs before the constructor body. */
-function inInstanceInitializer(code: string, blocks: Block[], at: number): boolean {
+function inInstanceInitializer(code: string, blocks: Block[], at: number, arrowScopes: Block[] = []): boolean {
   const cls = classScope(code, blocks, at);
   if (!cls) return false;
+  if (arrowScopes.some((b) => at >= b.start && at <= b.end && b.start > cls.start && b.end <= cls.end)) return false;
   const inner = scopeAt(code, blocks, at);
   if (inner.start !== cls.start || inner.end !== cls.end) return false;
   return !inStaticInitialization(code, blocks, at);
@@ -648,7 +693,7 @@ function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
     if (!isFunctionBody(code, b.start)) continue;
     if (isStaticMethodBody(code, b.start)) return false;
     const parent = blocks.filter((p) => p.start < b.start && p.end > b.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
-    return Boolean(parent && /\bclass\s+[\w$]+[^{]*$/.test(code.slice(Math.max(0, parent.start - 200), parent.start)));
+    return Boolean(parent && isClassBlock(code, parent.start));
   }
   if (inStaticInitialization(code, blocks, at)) return false;
   return true;
@@ -1474,6 +1519,50 @@ export const SCENE_RULES: Rule[] = [
             if (name) destructuredLocals.push({ name, at, declAt, isVar: m[1] === "var" });
           }
         }
+        const destructuredAssigns: { name: string; at: number }[] = [];
+        for (let i = 0; i < code.length; i++) {
+          const ch = code[i];
+          if (ch !== "{" && ch !== "[") continue;
+          const before = code.slice(Math.max(0, i - 20), i);
+          if (/\b(?:const|let|var)\s+$/.test(before)) continue;
+          if (ch === "[") {
+            let p = i - 1;
+            while (p >= 0 && /\s/.test(code[p] as string)) p--;
+            if (p >= 0 && /[\w$)\]}?]/.test(code[p] as string)) continue;
+          }
+          const close = closeOf(code, i);
+          if (close < 0) continue;
+          let j = skipSpace(code, close + 1);
+          if (code[j] !== "=" || code[j + 1] === "=" || code[j + 1] === ">") continue;
+          const found = new Map<number, Block>();
+          registerBindingPattern(code, i, close + 1, { start: 0, end: code.length }, found);
+          for (const at of found.keys()) {
+            const name = /^[\w$]+/.exec(code.slice(at))?.[0];
+            if (name) destructuredAssigns.push({ name, at });
+          }
+        }
+        const catchBindings: { name: string; at: number; scope: Block }[] = [];
+        for (const m of code.matchAll(/\bcatch\s*\(/g)) {
+          const open = (m.index ?? 0) + m[0].length - 1;
+          const close = closeOf(code, open);
+          if (close < 0) continue;
+          const bodyStart = skipSpace(code, close + 1);
+          const scope = blocks.find((b) => b.start === bodyStart);
+          if (!scope) continue;
+          const found = new Map<number, Block>();
+          const patternStart = skipSpace(code, open + 1);
+          if (code[patternStart] === "{" || code[patternStart] === "[") {
+            const patternClose = closeOf(code, patternStart);
+            if (patternClose > 0) registerBindingPattern(code, patternStart, patternClose + 1, scope, found);
+          } else {
+            const param = /^[\w$]+/.exec(code.slice(patternStart))?.[0];
+            if (param) found.set(patternStart, scope);
+          }
+          for (const at of found.keys()) {
+            const name = /^[\w$]+/.exec(code.slice(at))?.[0];
+            if (name) catchBindings.push({ name, at, scope });
+          }
+        }
         const functionScopeAt = (at: number): Block | undefined => {
           const containers = blocks.filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start));
           const arrows = arrowScopes.filter((b) => at >= b.start && at <= b.end);
@@ -1542,6 +1631,20 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length });
           assignsByName.set(name, list);
         }
+        const destructuredAssignsByName = new Map<string, { at: number }[]>();
+        for (const a of destructuredAssigns) {
+          if (!boxNames.has(a.name)) continue;
+          const list = destructuredAssignsByName.get(a.name) ?? [];
+          list.push({ at: a.at });
+          destructuredAssignsByName.set(a.name, list);
+        }
+        const catchByName = new Map<string, { at: number; scope: Block }[]>();
+        for (const c of catchBindings) {
+          if (!boxNames.has(c.name)) continue;
+          const list = catchByName.get(c.name) ?? [];
+          list.push({ at: c.at, scope: c.scope });
+          catchByName.set(c.name, list);
+        }
         const thisAssignsByName = new Map<string, AssignSite[]>();
         for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*=(?![=>])/g)) {
           const name = m[1] as string;
@@ -1560,7 +1663,7 @@ export const SCENE_RULES: Rule[] = [
           callsByName.set(name, list);
         }
         const bindingsByName = new Map<string, BoxBinding[]>();
-        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false): void => {
+        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false, fixedScope?: Block): void => {
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
@@ -1594,7 +1697,7 @@ export const SCENE_RULES: Rule[] = [
             if (!thisIsInstance(code, blocks, at)) return;
             scope = cls ?? { start: 0, end: code.length };
             // only a field initializer or constructor write outlives source order; a method write is deferred
-            const ctor = isConstructorBody(code, inner.start);
+            const ctor = inActiveConstructor(at);
             field = inClassBody || ctor;
             init = ctor ? "constructor" : inClassBody ? "field" : undefined;
           } else if (inClassBody) {
@@ -1616,6 +1719,7 @@ export const SCENE_RULES: Rule[] = [
               .sort((a, b) => a.end - a.start - (b.end - b.start) || b.at - a.at)[0];
             scope = target ?? inner;
           }
+          if (fixedScope) scope = fixedScope;
           const fn = field ? undefined : functionScopeAt(at);
           list.push({ name, at, start: scope.start, end: scope.end, box: isBox, self, field, ...(init ? { init } : {}), ...(fn ? { fn } : {}) });
           bindingsByName.set(key, list);
@@ -1625,12 +1729,15 @@ export const SCENE_RULES: Rule[] = [
           for (const d of destructuredByName.get(n) ?? []) addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar);
           for (const d of declsByName.get(n) ?? []) addBinding(n, d.at, false, d.rhsAt, true, d.isVar);
           for (const a of assignsByName.get(n) ?? []) addBinding(n, a.at, false, a.rhsAt);
+          for (const a of destructuredAssignsByName.get(n) ?? []) addBinding(n, a.at, false, a.at + n.length);
+          for (const c of catchByName.get(n) ?? []) addBinding(n, c.at, false, c.at + n.length, true, false, c.scope);
           for (const a of thisAssignsByName.get(n) ?? []) addBinding(n, a.at, true, a.rhsAt);
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
-          const initializerRead = inInstanceInitializer(code, blocks, at);
+          const initializerRead = inInstanceInitializer(code, blocks, at, arrowScopes);
           const constructorRead = inActiveConstructor(at);
+          const callFn = functionScopeAt(at);
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
             if (at < b.start || at > b.end) continue;
             // a write inside a function or method body only applies where that function runs; it must not
@@ -1640,8 +1747,12 @@ export const SCENE_RULES: Rule[] = [
             if (initializerRead && b.init === "constructor") continue;
             // a read inside the active constructor runs before a later assignment in that constructor
             if (constructorRead && b.init === "constructor" && b.at > at) continue;
-            // an instance field or constructor write is initialized before any method runs; ordinary writes stay ordered
-            if (!b.field && b.at > at) continue;
+            // source order only decides when the write and read run in the same execution context; a captured
+            // variable can be reassigned after a function is declared but before the function runs
+            const sameContext =
+              (b.fn === undefined && callFn === undefined) ||
+              (b.fn !== undefined && callFn !== undefined && b.fn.start === callFn.start && b.fn.end === callFn.end);
+            if (!b.field && b.at > at && sameContext) continue;
             const narrower = best !== undefined && b.end - b.start < best.end - best.start;
             const sameSpan = best !== undefined && b.end - b.start === best.end - best.start;
             const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 3);

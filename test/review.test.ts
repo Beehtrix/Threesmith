@@ -415,6 +415,77 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("lets a later top-level reassignment apply to a captured function read", () => {
+    const body =
+      "let box = new THREE.Box3();\n" +
+      "function read() { return box.getSize(); }\n" +
+      "box = { getSize: () => 1 };\n" +
+      "read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("resolves box fields on anonymous class expressions", () => {
+    for (const body of [
+      "const B = class { box = new THREE.Box3(); read() { return this.box.getSize(); } };\nnew B().read();\n",
+      "export default class { box = new THREE.Box3(); read() { return this.box.getSize(); } }\n",
+    ]) {
+      expect(hits(body).map((f) => f.line)).toEqual([3]);
+    }
+  });
+
+  it("does not mask an arrow call before a self-closing JSX element", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const box = new THREE.Box3();\n" +
+      "const read = () => box.getSize();\n" +
+      "const ui = <div/>;\n" +
+      "read();\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([3]);
+  });
+
+  it("keeps constructor classification for writes inside nested control blocks", () => {
+    const body =
+      "class B {\n" +
+      "  box = new THREE.Box3();\n" +
+      "  constructor() {\n" +
+      "    if (true) {\n" +
+      "      this.box = { getSize: () => 1 };\n" +
+      "    }\n" +
+      "  }\n" +
+      "  read() {\n" +
+      "    return this.box.getSize();\n" +
+      "  }\n" +
+      "}\n" +
+      "new B().read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("treats expression-arrow class field reads as deferred", () => {
+    const body =
+      "class B { box = new THREE.Box3(); read = () => this.box.getSize(); constructor() { this.box = { getSize: () => 1 }; } }\n" +
+      "new B().read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("records destructuring assignment writes", () => {
+    for (const body of [
+      "let box = new THREE.Box3();\n({ box } = { box: { getSize: () => 1 } });\nbox.getSize();\n",
+      "let box = new THREE.Box3();\n[box] = [{ getSize: () => 1 }];\nbox.getSize();\n",
+    ]) {
+      expect(hits(body)).toEqual([]);
+    }
+  });
+
+  it("registers catch clause bindings as shadowing", () => {
+    for (const body of [
+      "const box = new THREE.Box3();\ntry { throw { getSize: () => 1 }; } catch (box) { box.getSize(); }\n",
+      "const box = new THREE.Box3();\ntry { throw { box: { getSize: () => 1 } }; } catch ({ box }) { box.getSize(); }\n",
+    ]) {
+      expect(hits(body)).toEqual([]);
+    }
+  });
+
   it("reports the chained call on its own line, so disable-line covers it", () => {
     const chain = "const size = new THREE.Box3()\n  .setFromObject(mesh)\n  .getSize();\n";
     expect(hits(chain).map((f) => f.line)).toEqual([5]);
