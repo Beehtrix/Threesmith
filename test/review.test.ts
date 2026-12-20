@@ -512,6 +512,33 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(loud).map((f) => f.line)).toEqual([6]);
   });
 
+  it("keeps template interpolation calls when the template contains JSX-like markup", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const label = `<p>${mesh.getWorldPosition().x}</p>`;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([3]);
+  });
+
+  it("invalidates Box3 bindings on logical-assignment writes", () => {
+    for (const body of [
+      "let box = new THREE.Box3();\nbox &&= { getSize: () => 1 };\nbox.getSize();\n",
+      "class B { box = new THREE.Box3(); constructor() { this.box &&= { getSize: () => 1 }; } read() { return this.box.getSize(); } }\nnew B().read();\n",
+    ]) {
+      expect(hits(body)).toEqual([]);
+    }
+  });
+
+  it("recognizes computed and quoted method bodies as function scopes", () => {
+    for (const body of [
+      "const box = { getSize: () => 1 };\nconst obj = { [Symbol.iterator]() { var box = new THREE.Box3(); } };\nbox.getSize();\n",
+      'const box = { getSize: () => 1 };\nconst obj = { "read"() { var box = new THREE.Box3(); } };\nbox.getSize();\n',
+    ]) {
+      expect(hits(body)).toEqual([]);
+    }
+  });
+
   it("masks JSX text before interpreting quotes as JavaScript strings", () => {
     const source =
       "import * as THREE from 'three';\n" +

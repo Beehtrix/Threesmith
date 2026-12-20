@@ -183,8 +183,10 @@ function isJsxTagCloseAt(text: string, close: number): boolean {
 /** Blank JSX text nodes while keeping `{...}` expression containers executable. */
 function maskJsxText(text: string): string {
   const out = text.split("");
+  const jsMasked = maskStrings(text);
   for (const m of text.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
     const close = m.index ?? 0;
+    if (jsMasked[close] !== ">") continue;
     if (!isJsxTagCloseAt(text, close)) continue;
     const start = close + 1;
     const content = m[1] ?? "";
@@ -461,7 +463,7 @@ function isFunctionSignatureOpen(code: string, open: number): boolean {
     const name = /#?([\w$]+)\s*$/.exec(m[0])?.[1] ?? "";
     if (name && !/^(?:if|for|while|switch|catch|with)$/.test(name)) return true;
   }
-  return false;
+  return /(?:^|[{};,\n])\s*(?:(?:public|private|protected|static|async|get|set|readonly|override|abstract|declare|accessor)\s+)*(?:\*\s*)?(?:\[[^\[\]\n]+\]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')\s*$/.test(before);
 }
 
 /** Index after a balanced group used in a TypeScript type annotation. */
@@ -1703,7 +1705,7 @@ export const SCENE_RULES: Rule[] = [
           declsByName.set(d.name, list);
         }
         const assignsByName = new Map<string, AssignSite[]>();
-        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?![=>])/g)) {
+        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:&&=|\|\|=|\?\?=|=(?![=>]))/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const list = assignsByName.get(name) ?? [];
@@ -1725,7 +1727,7 @@ export const SCENE_RULES: Rule[] = [
           catchByName.set(c.name, list);
         }
         const thisAssignsByName = new Map<string, AssignSite[]>();
-        for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*=(?![=>])/g)) {
+        for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*(?:&&=|\|\|=|\?\?=|=(?![=>]))/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const list = thisAssignsByName.get(name) ?? [];
