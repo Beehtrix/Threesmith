@@ -204,6 +204,26 @@ function jsxTagAtStart(text: string, start: number): JsxTag | undefined {
   return { start, end, kind: closing ? "close" : self ? "self" : "open", name };
 }
 
+/** True when `<...>` at `start` is a TypeScript type-argument or type-parameter list, not JSX. */
+function isTypeArgumentList(text: string, start: number, tag: JsxTag): boolean {
+  if (tag.name === "") return false;
+  const previous = start > 0 ? (text[start - 1] as string) : "";
+  // `useRef<THREE.Mesh>(`, `Foo<T>`: a type-argument list directly follows an identifier.
+  if (tag.kind === "open" && /[\w$]/.test(previous)) return true;
+  // `<T,>` and similar lists are not valid tag names.
+  if (!/^[A-Za-z_$][\w$.:-]*$/.test(tag.name)) return true;
+  if (tag.kind !== "open") return false;
+  const inner = text.slice(start + 1, tag.end - 1).trim();
+  // `<T extends X>` or `<T = X>` is a type-parameter list.
+  if (/^[A-Za-z_$][\w$]*\s*(?:,|extends\b|=)/.test(inner)) return true;
+  // `<T>(x: T) => x` has no closing `</T>` and a parameter list follows it.
+  if (inner === tag.name) {
+    const rest = text.slice(tag.end).trimStart();
+    if ((rest.startsWith("(") || rest.startsWith("{")) && !text.slice(tag.end).includes(`</${tag.name}`)) return true;
+  }
+  return false;
+}
+
 /** Blank JSX text nodes while keeping `{...}` expression containers executable. */
 function maskJsxText(text: string): string {
   let current = text;
@@ -217,17 +237,35 @@ function maskJsxText(text: string): string {
       if (jsMasked[i] !== "<") continue;
       const tag = jsxTagAtStart(current, i);
       if (!tag) continue;
+      if (isTypeArgumentList(current, i, tag)) continue;
       tags.push(tag);
       i = tag.end - 1;
     }
-    const tagByEnd = new Map<number, JsxTag>();
+    const tagByEnd = new Map<number, { tag: JsxTag; index: number }>();
     const closeIndices = new Map<string, number[]>();
     tags.forEach((tag, index) => {
-      tagByEnd.set(tag.end, tag);
+      tagByEnd.set(tag.end, { tag, index });
       if (tag.kind === "close") {
         const list = closeIndices.get(tag.name) ?? [];
         list.push(index);
         closeIndices.set(tag.name, list);
+      }
+    });
+    // Pair open and close tags so each nested element restores its parent's brace depth.
+    const pairedOpen = new Set<number>();
+    const pairedClose = new Set<number>();
+    const pairStack: { name: string; index: number }[] = [];
+    tags.forEach((tag, index) => {
+      if (tag.kind === "open") {
+        pairStack.push({ name: tag.name, index });
+      } else if (tag.kind === "close") {
+        const at = pairStack.map((entry) => entry.name).lastIndexOf(tag.name);
+        if (at >= 0) {
+          const open = pairStack[at] as { name: string; index: number };
+          pairStack.splice(at, 1);
+          pairedOpen.add(open.index);
+          pairedClose.add(index);
+        }
       }
     });
     // Content ranges of open JSX elements that have a closing tag; a tag inside one of those ranges is followed by text.
@@ -250,13 +288,26 @@ function maskJsxText(text: string): string {
     });
     if (stack.length && rangeStart >= 0) openRanges.push({ start: rangeStart, end: current.length });
     // Expression containers can span nested JSX tags (`{cond ? <b/> : call()}`), so keep the brace
-    // depth across the text segments between tags.
+    // depth across the text segments between tags, but reset it inside each nested element: text in
+    // `<b>` stays text even when the element is itself inside an outer `{...}` expression.
     let braces = 0;
+    const savedBraces: number[] = [];
+    let appliedIndex = -1;
     for (const m of current.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
       const close = m.index ?? 0;
       if (jsMasked[close] !== ">") continue;
-      const tag = tagByEnd.get(close + 1);
-      if (!tag) continue;
+      const found = tagByEnd.get(close + 1);
+      if (!found) continue;
+      const { tag, index } = found;
+      for (let t = appliedIndex + 1; t <= index; t++) {
+        if (pairedOpen.has(t)) {
+          savedBraces.push(braces);
+          braces = 0;
+        } else if (pairedClose.has(t)) {
+          braces = savedBraces.length ? (savedBraces.pop() as number) : braces;
+        }
+      }
+      appliedIndex = index;
       if (tag.kind !== "open" && !openRanges.some((r) => close >= r.start && close < r.end)) continue;
       const start = close + 1;
       const content = m[1] ?? "";
@@ -2053,11 +2104,16 @@ export const SCENE_RULES: Rule[] = [
             if (resolveBox(n, c.index, c.self)?.box) box(c.method, n, c.at);
           }
         }
-        // new Box3( ... ).setFromObject( x ).getSize()
-        for (const m of code.matchAll(newRe("Box3"))) {
-          let at = closeOf(code, (m.index ?? 0) + m[0].length - 1);
+        // Box3 methods that return the same (or a new) Box3, so a fluent chain keeps a Box3 receiver.
+        const boxReturning = new Set([
+          "set", "setFromPoints", "setFromBufferAttribute", "setFromCenterAndSize", "setFromObject",
+          "clone", "copy", "makeEmpty", "intersect", "union", "applyMatrix4", "translate",
+          "expandByPoint", "expandByVector", "expandByScalar", "expandByObject",
+        ]);
+        const followBoxChain = (from: number, recv: string): void => {
+          let at = from;
           while (at >= 0) {
-            const next = /^\s*\.\s*([\w$]+)\s*\(/.exec(code.slice(at + 1));
+            const next = /^\s*(?:\?\.|\.)\s*([\w$]+)\s*(?:\?\.)?\s*\(/.exec(code.slice(at + 1));
             if (!next) break;
             const open = at + 1 + next[0].length - 1;
             const close = closeOf(code, open);
@@ -2066,11 +2122,30 @@ export const SCENE_RULES: Rule[] = [
             if ((method === "getSize" || method === "getCenter") && !code.slice(open + 1, close).trim()) {
               // at the method name, not the `)` of the call before it: the line, and the inline disable comments
               // that run.ts checks against it, belong to the call that has no argument
-              box(method, "box", at + 1 + next[0].indexOf(method));
+              box(method, recv, at + 1 + next[0].indexOf(method));
               break;
             }
+            if (!boxReturning.has(method)) break;
             at = close;
           }
+        };
+        // new Box3( ... ).setFromObject( x ).getSize()
+        for (const m of code.matchAll(newRe("Box3"))) {
+          const close = closeOf(code, (m.index ?? 0) + m[0].length - 1);
+          if (close >= 0) followBoxChain(close, "box");
+        }
+        // box.setFromObject( x ).getSize() on a tracked Box3 variable
+        for (const m of code.matchAll(/(?<![\w$.])(this\.)?([A-Za-z_$][\w$]*)\s*(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*\(/g)) {
+          const name = m[2] as string;
+          if (!boxNames.has(name)) continue;
+          const method = m[3] as string;
+          if (method === "getSize" || method === "getCenter") continue;
+          const self = Boolean(m[1]);
+          const at = m.index ?? 0;
+          if (self && !thisIsInstance(code, blocks, at)) continue;
+          if (!resolveBox(name, at, self)?.box) continue;
+          const close = closeOf(code, at + m[0].length - 1);
+          if (close >= 0) followBoxChain(close, name);
         }
       }
     },

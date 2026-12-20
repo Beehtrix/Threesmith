@@ -717,6 +717,43 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings.map((f) => f.line)).toEqual([4]);
   });
 
+  it("masks JSX text inside a nested element within an expression container", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "export function App() {\n" +
+      "  return <p>{true && <b>mesh.getWorldPosition()</b>}</p>;\n" +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("distinguishes TypeScript type arguments and parameters from JSX tags", () => {
+    const tsx =
+      "import * as THREE from 'three';\n" +
+      "export function App() {\n" +
+      "  const ref = useRef<THREE.Mesh>(new THREE.Mesh());\n" +
+      "  ref.current.getWorldPosition();\n" +
+      "  return <div/>;\n" +
+      "}\n";
+    const tsxFindings = reviewFiles({ "App.tsx": tsx }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(tsxFindings.map((f) => f.line)).toEqual([4]);
+    const generic =
+      "import * as THREE from 'three';\n" +
+      "const read = <T>(value: T) => value;\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "mesh.getWorldPosition();\n" +
+      "const ui = <div>{read(mesh)}</div>;\n" +
+      "read(ui);\n";
+    const genericFindings = reviewFiles({ "App.tsx": generic }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(genericFindings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("follows fluent Box3 calls on tracked variables", () => {
+    const body = "const box = new THREE.Box3();\nbox.setFromObject(mesh).getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([4]);
+    expect(hits("const box = new THREE.Box3();\nbox.setFromObject(mesh).getSize(new THREE.Vector3());\n")).toEqual([]);
+  });
+
   it("keeps Vue directive values executable", () => {
     const vue =
       "<script setup>\n" +
