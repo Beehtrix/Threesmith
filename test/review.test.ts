@@ -705,6 +705,40 @@ describe("missing-target-arg: strings and chained calls", () => {
       "new B().data.size;\n";
     expect(hits(body)).toEqual([]);
   });
+
+  it("keeps JSX expression containers executable across nested elements", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return <p>{false ? <b/> : mesh.getWorldPosition().x}</p>;\n" +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("keeps Vue directive values executable", () => {
+    const vue =
+      "<script setup>\n" +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "</script>\n" +
+      "<template>\n" +
+      '  <p :title="mesh.getWorldPosition().x"/>\n' +
+      "  <p>mesh.getWorldPosition()</p>\n" +
+      "</template>\n";
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([6]);
+  });
+
+  it("registers type-annotated class-field initializers", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "class B { box: THREE.Box3 = new THREE.Box3(); read() { return this.box.getSize(); } }\n" +
+      "new B().read();\n";
+    const findings = reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([2]);
+  });
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

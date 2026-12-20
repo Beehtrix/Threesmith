@@ -249,6 +249,9 @@ function maskJsxText(text: string): string {
       }
     });
     if (stack.length && rangeStart >= 0) openRanges.push({ start: rangeStart, end: current.length });
+    // Expression containers can span nested JSX tags (`{cond ? <b/> : call()}`), so keep the brace
+    // depth across the text segments between tags.
+    let braces = 0;
     for (const m of current.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
       const close = m.index ?? 0;
       if (jsMasked[close] !== ">") continue;
@@ -257,7 +260,6 @@ function maskJsxText(text: string): string {
       if (tag.kind !== "open" && !openRanges.some((r) => close >= r.start && close < r.end)) continue;
       const start = close + 1;
       const content = m[1] ?? "";
-      let braces = 0;
       for (let i = 0; i < content.length; i++) {
         const ch = content[i] as string;
         if (braces > 0) {
@@ -304,10 +306,21 @@ function maskJsxText(text: string): string {
 function maskComponent(text: string): string {
   const out = text.split("");
   const lower = text.toLowerCase();
+  // Vue bindings and directives (`:title="..."`, `v-if="..."`, `@click="..."`) hold executable JavaScript
+  // in a quoted attribute value. Keep the value text (its quotes get blanked) so maskStrings does not
+  // erase it as a JavaScript string.
+  const keep = new Uint8Array(text.length);
+  for (const m of text.matchAll(/(?:^|\s)(?:v-[\w-]+(?::(?:[\w.-]+|\[[^\]]+\]))?|[:@#](?:[\w.-]+|\[[^\]]+\]))(?:\.[\w-]+)*\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    const val = m[1] ?? m[2] ?? "";
+    if (!val) continue;
+    const start = (m.index ?? 0) + m[0].length - val.length - 1;
+    for (let i = start; i < start + val.length; i++) keep[i] = 1;
+  }
   const blank = (a: number, b: number): void => {
     let braces = 0;
     for (let i = Math.max(0, a); i < b && i < out.length; i++) {
       const ch = out[i] as string;
+      if (keep[i]) continue;
       if (ch === "{") {
         braces++;
         continue;
@@ -1885,6 +1898,31 @@ export const SCENE_RULES: Rule[] = [
           if (!boxNames.has(name)) continue;
           const list = thisAssignsByName.get(name) ?? [];
           list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length, op: m[2] as string });
+          thisAssignsByName.set(name, list);
+        }
+        // A type-annotated class field (`box: THREE.Box3 = new THREE.Box3()`) is an instance field too:
+        // only accept members directly in a class body, not typed parameters or typed local variables.
+        const isDirectClassMember = (at: number, cls: Block): boolean => {
+          let depth = 0;
+          for (let i = cls.start + 1; i < at; i++) {
+            const c = code[i];
+            if (c === "(" || c === "[" || c === "{") depth++;
+            else if (c === ")" || c === "]" || c === "}") depth--;
+          }
+          if (depth !== 0) return false;
+          const before = code.slice(cls.start + 1, at);
+          const sep = Math.max(before.lastIndexOf(";"), before.lastIndexOf("}"), before.lastIndexOf("{"), before.lastIndexOf("\n"));
+          const since = before.slice(sep + 1);
+          return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
+        };
+        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\??:\s*[\w$.<>\[\]|&,\s]+?(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
+          const name = m[1] as string;
+          if (!boxNames.has(name)) continue;
+          const at = m.index ?? 0;
+          const cls = classScope(code, blocks, at);
+          if (!cls || !isDirectClassMember(at, cls)) continue;
+          const list = thisAssignsByName.get(name) ?? [];
+          list.push({ at, rhsAt: at + m[0].length, op: m[2] as string });
           thisAssignsByName.set(name, list);
         }
         const callsByName = new Map<string, { index: number; self: boolean; method: string; at: number }[]>();
