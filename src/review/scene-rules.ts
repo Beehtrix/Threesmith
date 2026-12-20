@@ -207,10 +207,9 @@ function maskJsxText(text: string): string {
 
 /** Masked code with non-executable markup text removed for HTML and JSX/TSX files. */
 function executableCode(path: string, text: string): string {
-  const code = maskStrings(text);
-  if (/\.html?$/i.test(path)) return scriptOnly(code);
-  if (/\.[jt]sx$/i.test(path)) return maskJsxText(code);
-  return code;
+  if (/\.html?$/i.test(path)) return maskStrings(scriptOnly(text));
+  if (/\.[jt]sx$/i.test(path)) return maskStrings(maskJsxText(text));
+  return maskStrings(text);
 }
 
 interface Block {
@@ -356,6 +355,86 @@ function arrowBodyScope(code: string, blocks: Block[], bodyStart: number): Block
 function skipSpace(code: string, j: number): number {
   while (j < code.length && /\s/.test(code[j] as string)) j++;
   return j;
+}
+
+interface VarDeclarator {
+  name: string;
+  at: number;
+  rhsAt: number;
+  isVar: boolean;
+}
+
+/** Every initialized simple identifier declarator, including comma-separated ones. */
+function initializedDeclarators(code: string): VarDeclarator[] {
+  const out: VarDeclarator[] = [];
+  for (const m of code.matchAll(/(?<![\w$.])(const|let|var)\s+/g)) {
+    const isVar = m[1] === "var";
+    let j = (m.index ?? 0) + m[0].length;
+    while (j < code.length) {
+      j = skipSpace(code, j);
+      if (j >= code.length) break;
+      let name: string | undefined;
+      let nameAt = j;
+      if (code[j] === "{" || code[j] === "[") {
+        const close = closeOf(code, j);
+        if (close < 0) break;
+        j = close + 1;
+      } else {
+        const id = /^[A-Za-z_$][\w$]*/.exec(code.slice(j));
+        if (!id) break;
+        name = id[0];
+        nameAt = j;
+        j += name.length;
+      }
+      let angle = 0;
+      let eq = -1;
+      for (; j < code.length; j++) {
+        const c = code[j] as string;
+        if (c === "(" || c === "[" || c === "{") {
+          const close = closeOf(code, j);
+          if (close < 0) break;
+          j = close;
+          continue;
+        }
+        if (c === ")" || c === "]" || c === "}") break;
+        if (c === "<") angle++;
+        else if (c === ">" && code[j - 1] !== "=") {
+          if (angle > 0) angle--;
+        } else if (angle === 0 && c === "=" && code[j + 1] !== "=" && code[j - 1] !== "=" && code[j - 1] !== ">" && code[j - 1] !== "!" && code[j - 1] !== "<") {
+          eq = j;
+          break;
+        } else if (angle === 0 && (c === ";" || c === "," || (c === "\n" && !expressionContinuesLine(code, j)))) break;
+      }
+      if (eq < 0) {
+        if (code[j] === ",") {
+          j++;
+          continue;
+        }
+        break;
+      }
+      if (name) out.push({ name, at: nameAt, rhsAt: eq + 1, isVar });
+      let comma = false;
+      for (j = eq + 1; j < code.length; j++) {
+        const c = code[j] as string;
+        if (c === "(" || c === "[" || c === "{") {
+          const close = closeOf(code, j);
+          if (close < 0) break;
+          j = close;
+          continue;
+        }
+        if (c === ")" || c === "]" || c === "}" || c === ";") break;
+        if (c === ",") {
+          comma = true;
+          j++;
+          break;
+        }
+        if (c === "\n" && !expressionContinuesLine(code, j)) break;
+      }
+      if (comma) continue;
+      break;
+    }
+  }
+  return out;
 }
 
 /** Remove the TypeScript type parameter list that ends `text` (for example `unused<T>` -> `unused`). */
@@ -680,7 +759,7 @@ function inStaticInitialization(code: string, blocks: Block[], at: number): bool
     else if (c === ")" || c === "]" || c === "}") {
       depth--;
       if (c === "}" && depth === 0) memberStart = i + 1;
-    } else if (c === ";" && depth === 0) memberStart = i + 1;
+    } else if (depth === 0 && (c === ";" || (c === "\n" && !expressionContinuesLine(code, i)))) memberStart = i + 1;
   }
   return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*static\b/.test(code.slice(memberStart, at));
 }
@@ -1569,12 +1648,17 @@ export const SCENE_RULES: Rule[] = [
           return [...containers, ...arrows].sort((a, b) => a.end - a.start - (b.end - b.start))[0];
         };
         const inActiveConstructor = (at: number): boolean => {
-          const containing = blocks.filter((b) => at > b.start && at < b.end).sort((a, b) => a.end - a.start - (b.end - b.start));
-          for (const b of containing) {
-            if (isConstructorBody(code, b.start)) return true;
-            if (isFunctionScopeBlock(code, b.start)) return false;
+          const scopes: { start: number; end: number; constructor: boolean }[] = [];
+          for (const b of blocks) {
+            if (at <= b.start || at >= b.end) continue;
+            if (isConstructorBody(code, b.start)) scopes.push({ start: b.start, end: b.end, constructor: true });
+            else if (isFunctionScopeBlock(code, b.start)) scopes.push({ start: b.start, end: b.end, constructor: false });
           }
-          return false;
+          for (const b of arrowScopes) {
+            if (at >= b.start && at <= b.end) scopes.push({ start: b.start, end: b.end, constructor: false });
+          }
+          scopes.sort((a, b) => a.end - a.start - (b.end - b.start));
+          return scopes[0]?.constructor ?? false;
         };
         const forHeaders = forHeadersOf(code, blocks);
         const loopScopeAt = (at: number): Block | undefined => {
@@ -1602,12 +1686,7 @@ export const SCENE_RULES: Rule[] = [
           list.push(d);
           destructuredByName.set(d.name, list);
         }
-        const declSites: { name: string; at: number; rhsAt: number; isVar: boolean }[] = [];
-        for (const m of code.matchAll(/(?<![\w$.])(const|let|var)\s+([A-Za-z_$][\w$]*)\b[^=;\n]*=/g)) {
-          const name = m[2] as string;
-          if (!boxNames.has(name)) continue;
-          declSites.push({ name, at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length, isVar: m[1] === "var" });
-        }
+        const declSites: { name: string; at: number; rhsAt: number; isVar: boolean }[] = initializedDeclarators(code).filter((d) => boxNames.has(d.name));
         for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(\s*(const|let|var)\s+([A-Za-z_$][\w$]*)\s+(?:of|in)\b/g)) {
           const kind = m[1] as string;
           const name = m[2] as string;

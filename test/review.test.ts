@@ -486,6 +486,58 @@ describe("missing-target-arg: strings and chained calls", () => {
     }
   });
 
+  it("registers every comma-separated declarator in its declaration scope", () => {
+    expect(hits("const box = { getSize: () => 1 };\n{ const x = 0, box = new THREE.Box3(); }\nbox.getSize();\n")).toEqual([]);
+    expect(
+      hits("const box = { getSize: () => 1 };\n{ const x = 0, box = new THREE.Box3(); box.getSize(); }\n").map((f) => f.line),
+    ).toEqual([4]);
+  });
+
+  it("stops constructor classification at expression-arrow scopes", () => {
+    const quiet =
+      "class B {\n" +
+      "  box = { getSize: () => 1 };\n" +
+      "  constructor() { this.reset = () => this.box = new THREE.Box3(); }\n" +
+      "  read() { return this.box.getSize(); }\n" +
+      "}\n" +
+      "new B().read();\n";
+    expect(hits(quiet)).toEqual([]);
+    const loud =
+      "class B {\n" +
+      "  box = new THREE.Box3();\n" +
+      "  constructor() { this.reset = () => this.box = { getSize: () => 1 }; }\n" +
+      "  read() { return this.box.getSize(); }\n" +
+      "}\n" +
+      "new B().read();\n";
+    expect(hits(loud).map((f) => f.line)).toEqual([6]);
+  });
+
+  it("masks JSX text before interpreting quotes as JavaScript strings", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = <p>Player's position: {mesh.getWorldPosition().x}</p>;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([3]);
+  });
+
+  it("masks HTML text before interpreting quotes as JavaScript strings", () => {
+    const html =
+      "Text with it's apostrophe<p>still text</p>\n" +
+      '<script type="module">\n' +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "mesh.getWorldPosition();\n" +
+      "</script>\n";
+    const findings = reviewFiles({ "index.html": html }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([5]);
+  });
+
+  it("honors ASI when ending static-field initialization contexts", () => {
+    const body = "class B {\n  static n = 1\n  box = new THREE.Box3()\n  size = this.box.getSize()\n}\n";
+    expect(hits(body).map((f) => f.line)).toEqual([6]);
+  });
+
   it("reports the chained call on its own line, so disable-line covers it", () => {
     const chain = "const size = new THREE.Box3()\n  .setFromObject(mesh)\n  .getSize();\n";
     expect(hits(chain).map((f) => f.line)).toEqual([5]);
