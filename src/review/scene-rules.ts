@@ -522,9 +522,65 @@ function expressionContinuesLine(code: string, nl: number): boolean {
   return ".([+*/%&|^<>=?:-".includes(next);
 }
 
+/** Expression-arrow bodies of one masked source, computed once from right to left so nested arrows stay linear. */
+const arrowEndCache = new Map<string, Map<number, Block>>();
+
+function arrowBodyEnds(code: string, blocks: Block[]): Map<number, Block> {
+  const cached = arrowEndCache.get(code);
+  if (cached) return cached;
+  if (arrowEndCache.size >= 4) arrowEndCache.clear();
+  const ends = new Map<number, Block>();
+  const starts: number[] = [];
+  for (const m of code.matchAll(/=>/g)) {
+    let j = (m.index ?? 0) + 2;
+    while (j < code.length && /\s/.test(code[j] as string)) j++;
+    if (j < code.length && code[j] === "{") continue;
+    starts.push(j);
+  }
+  for (let s = starts.length - 1; s >= 0; s--) {
+    const start = starts[s] as number;
+    if (ends.has(start)) continue;
+    let depth = 0;
+    let end = code.length;
+    for (let i = start; i < code.length; i++) {
+      // an inner arrow body already measured ends where this body ends too: jump over it
+      if (depth === 0) {
+        const known = ends.get(i);
+        if (known !== undefined && known.end > i) {
+          i = known.end - 1;
+          continue;
+        }
+      }
+      const c = code[i];
+      if (c === "\n" && depth === 0 && !expressionContinuesLine(code, i)) {
+        end = i;
+        break;
+      }
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+        depth--;
+      } else if ((c === ";" || c === ",") && depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    ends.set(start, { start, end });
+  }
+  arrowEndCache.set(code, ends);
+  return ends;
+}
+
 /** The scope of an arrow's body that starts at `bodyStart`: its block or its expression. */
 function arrowBodyScope(code: string, blocks: Block[], bodyStart: number): Block {
   if (code[bodyStart] === "{") return blocks.find((b) => b.start === bodyStart) ?? { start: bodyStart, end: bodyStart };
+  const ends = arrowBodyEnds(code, blocks);
+  const known = ends.get(bodyStart);
+  if (known) return known;
+  // an arrow spelled without `=>` directly before the start (not produced by the scan): measure it alone
   let depth = 0;
   let end = code.length;
   for (let i = bodyStart; i < code.length; i++) {
@@ -818,8 +874,10 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     if (close < 0) continue;
     const body = bodyAfterParen(code, open, close);
     if (!body) continue;
-    const scope = body.arrow ? arrowBodyScope(code, blocks, body.start) : blocks.find((b) => b.start === body.start);
-    if (!scope) continue;
+    const bodyScope = body.arrow ? arrowBodyScope(code, blocks, body.start) : blocks.find((b) => b.start === body.start);
+    if (!bodyScope) continue;
+    // a parameter shadows the outer name from the signature on, so later default initializers see it too
+    const scope = { start: open, end: bodyScope.end };
     ranges.push({ open, close, scope });
     let depth = 0;
     let segStart = open + 1;
@@ -2023,7 +2081,7 @@ export const SCENE_RULES: Rule[] = [
             const ctor = inActiveConstructor(at);
             field = inClassBody || ctor;
             init = ctor ? "constructor" : inClassBody ? "field" : undefined;
-          } else if (inClassBody) {
+          } else if (inClassBody && cls !== undefined && isDirectClassMember(at, cls)) {
             // a class-body field is reached as `this.box`, never as a lexical name
             const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
             if (!isStatic) {

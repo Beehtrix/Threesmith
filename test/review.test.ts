@@ -260,6 +260,29 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("includes later default-parameter initializers in an earlier parameter's scope", () => {
+    const body =
+      "const box = new THREE.Box3();\n" +
+      "function read(box = { getSize: () => 1 }, size = box.getSize()) { return size; }\n" +
+      "read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("reviews deeply nested expression arrows without rescanning each suffix", () => {
+    const body = "const f = " + "()=>".repeat(16000) + "0;\n";
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("resolves assignments inside class field initializers against lexical bindings", () => {
+    const body =
+      "let box = new THREE.Box3();\n" +
+      "class B { size = (box = { getSize: () => 1 }, box.getSize()); }\n" +
+      "new B();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("does not let a nested object method write update a class field", () => {
     const body =
       "class Bounds {\n" +
