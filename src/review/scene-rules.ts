@@ -153,6 +153,19 @@ function jsxTagEnd(text: string, start: number): number {
   let braces = 0;
   while (i < text.length) {
     const c = text[i] as string;
+    if (braces === 0 && (c === '"' || c === "'")) {
+      // a quoted attribute value may hold `>` (or `<`) that is not the end of the tag
+      const quote = c;
+      i++;
+      while (i < text.length && text[i] !== quote) {
+        if (text[i] === "\\") i++;
+        else if (text[i] === "\n") return -1;
+        i++;
+      }
+      if (i >= text.length) return -1;
+      i++;
+      continue;
+    }
     if (c === "{") {
       braces++;
       i++;
@@ -196,6 +209,27 @@ function maskJsxText(text: string): string {
       let braces = 0;
       for (let i = 0; i < content.length; i++) {
         const ch = content[i] as string;
+        if (braces > 0) {
+          // literals inside an expression container must not change the brace depth
+          if (ch === '"' || ch === "'" || ch === "`") {
+            const quote = ch;
+            i++;
+            while (i < content.length) {
+              if (content[i] === "\\") i++;
+              else if (content[i] === quote) break;
+              else if (quote !== "`" && content[i] === "\n") break;
+              i++;
+            }
+            continue;
+          }
+          if (ch === "/") {
+            const end = regexEnd(current, start + i);
+            if (end > 0) {
+              i = end - start - 1;
+              continue;
+            }
+          }
+        }
         if (ch === "{") {
           braces++;
           continue;
@@ -215,10 +249,47 @@ function maskJsxText(text: string): string {
   }
 }
 
-/** Masked code with non-executable markup text removed for HTML and JSX/TSX files. */
+/** Blank markup text outside `<script>` in Vue and Svelte files, keeping `{ ... }` template expressions executable. */
+function maskComponent(text: string): string {
+  const out = text.split("");
+  const lower = text.toLowerCase();
+  const blank = (a: number, b: number): void => {
+    let braces = 0;
+    for (let i = Math.max(0, a); i < b && i < out.length; i++) {
+      const ch = out[i] as string;
+      if (ch === "{") {
+        braces++;
+        continue;
+      }
+      if (ch === "}") {
+        if (braces > 0) braces--;
+        continue;
+      }
+      if (braces === 0 && ch !== "\n") out[i] = " ";
+    }
+  };
+  let last = 0;
+  for (const m of text.matchAll(/<script\b[^>]*>/gi)) {
+    const open = m.index ?? 0;
+    const from = open + m[0].length;
+    blank(last, open);
+    blank(open, from);
+    const to = lower.indexOf("</script", from);
+    if (to < 0) {
+      last = text.length;
+      break;
+    }
+    last = to;
+  }
+  blank(last, text.length);
+  return out.join("");
+}
+
+/** Masked code with non-executable markup text removed for HTML, JSX/TSX, Vue and Svelte files. */
 function executableCode(path: string, text: string): string {
   if (/\.html?$/i.test(path)) return maskStrings(scriptOnly(text));
   if (/\.[jt]sx$/i.test(path)) return maskStrings(maskJsxText(text));
+  if (/\.(?:vue|svelte)$/i.test(path)) return maskStrings(maskComponent(text));
   return maskStrings(text);
 }
 
@@ -1577,7 +1648,7 @@ export const SCENE_RULES: Rule[] = [
     message: "This method writes into the vector you pass and returns it; called without one it throws a TypeError.",
     fix: "Create the vector once and pass it: const _p = new THREE.Vector3(); mesh.getWorldPosition( _p ); (not every frame, see alloc-in-loop).",
     check(ctx, report) {
-      const noArgs = String.raw`\s*\(\s*\)`;
+      const noArgs = String.raw`\s*(?:\?\.)?\s*\(\s*\)`;
       const fixFor = (method: string, recv: string, cls: string, v: string): string =>
         `Create the ${cls} once and pass it: const ${v} = new THREE.${cls}(); ${recv}.${method}( ${v} ); (not every frame, see alloc-in-loop).`;
       for (const f of ctx.three) {
@@ -1726,6 +1797,14 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: m.index ?? 0, rhsAt: (m.index ?? 0) + m[0].length, op: m[2] as string });
           assignsByName.set(name, list);
         }
+        for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(\s*([A-Za-z_$][\w$]*)\s+(?:of|in)\b/g)) {
+          const name = m[1] as string;
+          if (!boxNames.has(name)) continue;
+          const nameAt = (m.index ?? 0) + m[0].lastIndexOf(name);
+          const list = assignsByName.get(name) ?? [];
+          list.push({ at: nameAt, rhsAt: nameAt + name.length, op: "=" });
+          assignsByName.set(name, list);
+        }
         const destructuredAssignsByName = new Map<string, { at: number }[]>();
         for (const a of destructuredAssigns) {
           if (!boxNames.has(a.name)) continue;
@@ -1749,7 +1828,7 @@ export const SCENE_RULES: Rule[] = [
           thisAssignsByName.set(name, list);
         }
         const callsByName = new Map<string, { index: number; self: boolean; method: string; at: number }[]>();
-        for (const m of code.matchAll(/(?<![\w$.])(this\.)?([A-Za-z_$][\w$]*)\s*\.\s*(getSize|getCenter)\s*\(\s*\)/g)) {
+        for (const m of code.matchAll(/(?<![\w$.])(this\.)?([A-Za-z_$][\w$]*)\s*(?:\?\.|\.)\s*(getSize|getCenter)\s*(?:\?\.)?\s*\(\s*\)/g)) {
           const name = m[2] as string;
           if (!boxNames.has(name)) continue;
           const method = m[3] as string;
@@ -1863,7 +1942,7 @@ export const SCENE_RULES: Rule[] = [
         // Object3D methods: these names are specific to three
         for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {
           const method = m[1] as string;
-          const recv = /([\w$]+)\s*$/.exec(code.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0))?.[1] ?? "mesh";
+          const recv = /([\w$]+)\s*\??\s*$/.exec(code.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0))?.[1] ?? "mesh";
           const quat = method === "getWorldQuaternion";
           report(f, m.index ?? 0, { fix: fixFor(method, recv, quat ? "Quaternion" : "Vector3", quat ? "_q" : "_v") });
         }

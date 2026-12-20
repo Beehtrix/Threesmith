@@ -617,6 +617,62 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits("const box = { getSize: () => 1 };\nclass B { static { var box = new THREE.Box3(); } }\nbox.getSize();\n")).toEqual([]);
     expect(hits("let box = new THREE.Box3();\nclass B { static { box = { getSize: () => 1 }; } }\nbox.getSize();\n")).toEqual([]);
   });
+
+  it("records writes from assignment-form iteration headers", () => {
+    expect(hits("let box = new THREE.Box3();\nfor (box of [{ getSize: () => 1 }]) { box.getSize(); }\n")).toEqual([]);
+  });
+
+  it("ignores Vue and Svelte template text but keeps template expressions executable", () => {
+    const vue =
+      "<script setup>\n" +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "</script>\n" +
+      "<template>\n" +
+      "  <p>mesh.getWorldPosition()</p>\n" +
+      "  <p>{{ mesh.getWorldPosition().x }}</p>\n" +
+      "</template>\n";
+    const vueFindings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(vueFindings.map((f) => f.line)).toEqual([7]);
+    const svelte =
+      "<script>\n" +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "</script>\n" +
+      "<p>mesh.getWorldPosition()</p>\n" +
+      "<p>{mesh.getWorldPosition().x}</p>\n";
+    const svelteFindings = reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(svelteFindings.map((f) => f.line)).toEqual([6]);
+  });
+
+  it("skips quoted JSX attributes when locating tag ends", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      '  return <p title="a > b">mesh.getWorldPosition()</p>;\n' +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("ignores literal braces in JSX expression containers when tracking depth", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      '  return <p>{"}"}{mesh.getWorldPosition().x}</p>;\n' +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("recognizes optional chaining in targetless-call matches", () => {
+    expect(hits("const box = new THREE.Box3();\nbox?.getSize();\n").map((f) => f.line)).toEqual([4]);
+    expect(hits("const box = new THREE.Box3();\nbox.getSize?.();\n").map((f) => f.line)).toEqual([4]);
+    expect(hits("mesh.getWorldPosition?.();\n").map((f) => f.line)).toEqual([3]);
+    expect(hits("mesh?.getWorldPosition();\n").map((f) => f.line)).toEqual([3]);
+  });
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
