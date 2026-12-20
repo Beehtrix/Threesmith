@@ -292,44 +292,37 @@ function maskJsxText(text: string): string {
     // `<b>` stays text even when the element is itself inside an outer `{...}` expression.
     let braces = 0;
     const savedBraces: number[] = [];
-    let appliedIndex = -1;
-    for (const m of current.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
-      const close = m.index ?? 0;
-      if (jsMasked[close] !== ">") continue;
-      const found = tagByEnd.get(close + 1);
-      if (!found) continue;
-      const { tag, index } = found;
-      for (let t = appliedIndex + 1; t <= index; t++) {
-        if (pairedOpen.has(t)) {
-          savedBraces.push(braces);
-          braces = 0;
-        } else if (pairedClose.has(t)) {
-          braces = savedBraces.length ? (savedBraces.pop() as number) : braces;
-        }
+    for (let index = 0; index < tags.length; index++) {
+      const tag = tags[index] as JsxTag;
+      if (pairedOpen.has(index)) {
+        savedBraces.push(braces);
+        braces = 0;
+      } else if (pairedClose.has(index)) {
+        braces = savedBraces.length ? (savedBraces.pop() as number) : braces;
       }
-      appliedIndex = index;
+      const close = tag.end - 1;
       if (tag.kind !== "open" && !openRanges.some((r) => close >= r.start && close < r.end)) continue;
-      const start = close + 1;
-      const content = m[1] ?? "";
-      for (let i = 0; i < content.length; i++) {
-        const ch = content[i] as string;
+      const start = tag.end;
+      const contentEnd = index + 1 < tags.length ? (tags[index + 1] as JsxTag).start : current.length;
+      for (let i = start; i < contentEnd; i++) {
+        const ch = current[i] as string;
         if (braces > 0) {
           // literals inside an expression container must not change the brace depth
           if (ch === '"' || ch === "'" || ch === "`") {
             const quote = ch;
             i++;
-            while (i < content.length) {
-              if (content[i] === "\\") i++;
-              else if (content[i] === quote) break;
-              else if (quote !== "`" && content[i] === "\n") break;
+            while (i < contentEnd) {
+              if (current[i] === "\\") i++;
+              else if (current[i] === quote) break;
+              else if (quote !== "`" && current[i] === "\n") break;
               i++;
             }
             continue;
           }
           if (ch === "/") {
-            const end = regexEnd(current, start + i);
+            const end = regexEnd(current, i);
             if (end > 0) {
-              i = end - start - 1;
+              i = end - 1;
               continue;
             }
           }
@@ -342,8 +335,8 @@ function maskJsxText(text: string): string {
           if (braces > 0) braces--;
           continue;
         }
-        if (braces === 0 && ch !== "\n" && out[start + i] !== " ") {
-          out[start + i] = " ";
+        if (braces === 0 && ch !== "\n" && out[i] !== " ") {
+          out[i] = " ";
           changed = true;
         }
       }
@@ -541,6 +534,7 @@ function arrowBodyEnds(code: string, blocks: Block[]): Map<number, Block> {
     const start = starts[s] as number;
     if (ends.has(start)) continue;
     let depth = 0;
+    let ternaries = 0;
     let end = code.length;
     for (let i = start; i < code.length; i++) {
       // an inner arrow body already measured ends where this body ends too: jump over it
@@ -566,6 +560,16 @@ function arrowBodyEnds(code: string, blocks: Block[]): Map<number, Block> {
       } else if ((c === ";" || c === ",") && depth === 0) {
         end = i;
         break;
+      } else if (depth === 0 && c === "?") {
+        // `?.` and `??` are not conditional operators
+        if (code[i + 1] !== "." && code[i + 1] !== "?" && code[i - 1] !== "?") ternaries++;
+      } else if (depth === 0 && c === ":") {
+        // the `:` of an enclosing conditional ends the arrow body here
+        if (ternaries > 0) ternaries--;
+        else {
+          end = i;
+          break;
+        }
       }
     }
     ends.set(start, { start, end });
@@ -899,7 +903,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
             if (patClose >= 0 && patClose < i) registerBindingPattern(code, p, patClose + 1, scope, ordinary);
             else registerBindingPattern(code, p, i, scope, ordinary);
           } else {
-            const pm = /^\s*(?:\.\.\.)?([\w$]+)/.exec(seg);
+            const pm = /^\s*(?:(?:public|private|protected|readonly|override)\s+)*(?:\.\.\.)?([\w$]+)/.exec(seg);
             if (pm) {
               const at = segStart + pm[0].length - pm[1]!.length;
               if (!/^\s*=/.test(seg.slice(pm[0].length))) ordinary.set(at, scope);
@@ -2024,6 +2028,19 @@ export const SCENE_RULES: Rule[] = [
           const since = before.slice(sep + 1);
           return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
         };
+        const isDirectClassFieldDeclaration = (at: number, cls: Block): boolean => {
+          let depth = 0;
+          for (let i = cls.start + 1; i < at; i++) {
+            const c = code[i];
+            if (c === "(" || c === "[" || c === "{") depth++;
+            else if (c === ")" || c === "]" || c === "}") depth--;
+          }
+          if (depth !== 0) return false;
+          const before = code.slice(cls.start + 1, at);
+          const sep = Math.max(before.lastIndexOf(";"), before.lastIndexOf("}"), before.lastIndexOf("{"), before.lastIndexOf("\n"));
+          const since = before.slice(sep + 1);
+          return /^\s*(?:(?:public|private|protected|static|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
+        };
         for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\??:\s*[\w$.<>\[\]|&,\s]+?(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
@@ -2081,7 +2098,7 @@ export const SCENE_RULES: Rule[] = [
             const ctor = inActiveConstructor(at);
             field = inClassBody || ctor;
             init = ctor ? "constructor" : inClassBody ? "field" : undefined;
-          } else if (inClassBody && cls !== undefined && isDirectClassMember(at, cls)) {
+          } else if (inClassBody && cls !== undefined && isDirectClassFieldDeclaration(at, cls)) {
             // a class-body field is reached as `this.box`, never as a lexical name
             const isStatic = /\bstatic\s+(?:[\w$]+\s+)*$/.test(code.slice(Math.max(0, at - 60), at));
             if (!isStatic) {

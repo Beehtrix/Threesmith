@@ -268,6 +268,28 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("keeps a static class field from shadowing an outer lexical binding", () => {
+    const body = "const box = { getSize: () => 1 };\nclass B { static box = new THREE.Box3(); }\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("ends an expression arrow scope at an enclosing ternary colon", () => {
+    const body = "const box = new THREE.Box3();\nconst result = false ? box => box.getSize() : box.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([4]);
+  });
+
+  it("skips constructor parameter-property modifiers when registering parameters", () => {
+    const body = "const box = new THREE.Box3();\nclass B { constructor(private box: { getSize(): number }) { box.getSize(); } }\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("keeps JSX expressions with comparison operators executable", () => {
+    const findings = reviewFiles({
+      "main.tsx": head + "const p = <p>{0 > 1 ? <b/> : mesh.getWorldPosition().x}</p>;\n",
+    }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.length).toBe(1);
+  });
+
   it("reviews deeply nested expression arrows without rescanning each suffix", () => {
     const body = "const f = " + "()=>".repeat(16000) + "0;\n";
     const started = performance.now();
