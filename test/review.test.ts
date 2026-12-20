@@ -673,6 +673,38 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits("mesh.getWorldPosition?.();\n").map((f) => f.line)).toEqual([3]);
     expect(hits("mesh?.getWorldPosition();\n").map((f) => f.line)).toEqual([3]);
   });
+
+  it("keeps JavaScript between completed JSX roots executable", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const a = <div/>; mesh.getWorldPosition(); const b = <span/>;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([3]);
+  });
+
+  it("still masks text after a self-closing child inside an open JSX element", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = <p><br/> mesh.getWorldPosition()</p>;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("indexes uninitialized bindings before associating writes", () => {
+    expect(hits("const box = { getSize: () => 1 };\n{ let box; box = new THREE.Box3(); }\nbox.getSize();\n")).toEqual([]);
+    expect(
+      hits("const box = { getSize: () => 1 };\n{ let box; box = new THREE.Box3(); box.getSize(); }\n").map((f) => f.line),
+    ).toEqual([4]);
+  });
+
+  it("keeps the field-initializer phase through object-literal braces", () => {
+    const body =
+      "class B { box = { getSize: () => 1 }; data = { size: this.box.getSize() }; constructor() { this.box = new THREE.Box3(); } }\n" +
+      "new B().data.size;\n";
+    expect(hits(body)).toEqual([]);
+  });
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

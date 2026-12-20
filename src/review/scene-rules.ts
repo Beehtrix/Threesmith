@@ -184,13 +184,24 @@ function jsxTagEnd(text: string, start: number): number {
   return -1;
 }
 
-/** True when `close` is the `>` that ends a real JSX tag ending there. */
-function isJsxTagCloseAt(text: string, close: number): boolean {
-  for (let start = close - 1; start >= 0 && start >= close - 1000; start--) {
-    if (text[start] !== "<") continue;
-    if (jsxTagEnd(text, start) === close + 1) return true;
-  }
-  return false;
+interface JsxTag {
+  start: number;
+  end: number;
+  kind: "open" | "close" | "self";
+  name: string;
+}
+
+/** Parse the JSX tag starting at `start` (the `<`), or undefined when it is not a tag. */
+function jsxTagAtStart(text: string, start: number): JsxTag | undefined {
+  const end = jsxTagEnd(text, start);
+  if (end <= 0) return undefined;
+  let inner = text.slice(start + 1, end - 1).trim();
+  const closing = inner.startsWith("/");
+  if (closing) inner = inner.slice(1).trimStart();
+  const self = !closing && /\/$/.test(inner);
+  if (self) inner = inner.slice(0, -1).trimEnd();
+  const name = inner.split(/\s+/)[0] ?? "";
+  return { start, end, kind: closing ? "close" : self ? "self" : "open", name };
 }
 
 /** Blank JSX text nodes while keeping `{...}` expression containers executable. */
@@ -200,10 +211,50 @@ function maskJsxText(text: string): string {
     const jsMasked = maskStrings(current);
     const out = current.split("");
     let changed = false;
+    // Every real JSX tag in the masked view. Tags inside strings or templates are already blanked in jsMasked.
+    const tags: JsxTag[] = [];
+    for (let i = 0; i < current.length; i++) {
+      if (jsMasked[i] !== "<") continue;
+      const tag = jsxTagAtStart(current, i);
+      if (!tag) continue;
+      tags.push(tag);
+      i = tag.end - 1;
+    }
+    const tagByEnd = new Map<number, JsxTag>();
+    const closeIndices = new Map<string, number[]>();
+    tags.forEach((tag, index) => {
+      tagByEnd.set(tag.end, tag);
+      if (tag.kind === "close") {
+        const list = closeIndices.get(tag.name) ?? [];
+        list.push(index);
+        closeIndices.set(tag.name, list);
+      }
+    });
+    // Content ranges of open JSX elements that have a closing tag; a tag inside one of those ranges is followed by text.
+    const openRanges: { start: number; end: number }[] = [];
+    const stack: string[] = [];
+    let rangeStart = -1;
+    tags.forEach((tag, index) => {
+      if (tag.kind === "open") {
+        if (!(closeIndices.get(tag.name) ?? []).some((closeIndex) => closeIndex > index)) return;
+        if (!stack.length) rangeStart = tag.end;
+        stack.push(tag.name);
+      } else if (tag.kind === "close") {
+        const at = stack.lastIndexOf(tag.name);
+        if (at >= 0) stack.splice(at, 1);
+        if (!stack.length && rangeStart >= 0) {
+          openRanges.push({ start: rangeStart, end: tag.start });
+          rangeStart = -1;
+        }
+      }
+    });
+    if (stack.length && rangeStart >= 0) openRanges.push({ start: rangeStart, end: current.length });
     for (const m of current.matchAll(/>([^<>]*)<(?=[A-Za-z/!])/g)) {
       const close = m.index ?? 0;
       if (jsMasked[close] !== ">") continue;
-      if (!isJsxTagCloseAt(current, close)) continue;
+      const tag = tagByEnd.get(close + 1);
+      if (!tag) continue;
+      if (tag.kind !== "open" && !openRanges.some((r) => close >= r.start && close < r.end)) continue;
       const start = close + 1;
       const content = m[1] ?? "";
       let braces = 0;
@@ -443,9 +494,10 @@ interface VarDeclarator {
   at: number;
   rhsAt: number;
   isVar: boolean;
+  hasInit: boolean;
 }
 
-/** Every initialized simple identifier declarator, including comma-separated ones. */
+/** Every simple identifier declarator, initialized or not, including comma-separated ones. */
 function initializedDeclarators(code: string): VarDeclarator[] {
   const out: VarDeclarator[] = [];
   for (const m of code.matchAll(/(?<![\w$.])(const|let|var)\s+/g)) {
@@ -487,13 +539,14 @@ function initializedDeclarators(code: string): VarDeclarator[] {
         } else if (angle === 0 && (c === ";" || c === "," || (c === "\n" && !expressionContinuesLine(code, j)))) break;
       }
       if (eq < 0) {
+        if (name) out.push({ name, at: nameAt, rhsAt: nameAt + name.length, isVar, hasInit: false });
         if (code[j] === ",") {
           j++;
           continue;
         }
         break;
       }
-      if (name) out.push({ name, at: nameAt, rhsAt: eq + 1, isVar });
+      if (name) out.push({ name, at: nameAt, rhsAt: eq + 1, isVar, hasInit: true });
       let comma = false;
       for (j = eq + 1; j < code.length; j++) {
         const c = code[j] as string;
@@ -827,7 +880,14 @@ function inInstanceInitializer(code: string, blocks: Block[], at: number, arrowS
   if (!cls) return false;
   if (arrowScopes.some((b) => at >= b.start && at <= b.end && b.start > cls.start && b.end <= cls.end)) return false;
   const inner = scopeAt(code, blocks, at);
-  if (inner.start !== cls.start || inner.end !== cls.end) return false;
+  if (inner.start !== cls.start || inner.end !== cls.end) {
+    // An eager brace inside a field initializer (an object literal or call arguments) keeps the initializer
+    // phase; only a nested function or method body defers the read to when that function runs.
+    const deferred = blocks.some(
+      (b) => at > b.start && at < b.end && b.start > cls.start && b.end <= cls.end && isFunctionScopeBlock(code, b.start),
+    );
+    if (deferred) return false;
+  }
   return !inStaticInitialization(code, blocks, at);
 }
 
@@ -1754,7 +1814,7 @@ export const SCENE_RULES: Rule[] = [
           }
           return undefined;
         };
-        type Site = { at: number; rhsAt: number; isVar: boolean };
+        type Site = { at: number; rhsAt: number; isVar: boolean; hasInit?: boolean };
         type AssignSite = { at: number; rhsAt: number; op: string };
         const paramSites = new Map<string, number[]>();
         for (const at of [...params.ordinary.keys()].sort((a, b) => a - b)) {
@@ -1773,20 +1833,20 @@ export const SCENE_RULES: Rule[] = [
           list.push(d);
           destructuredByName.set(d.name, list);
         }
-        const declSites: { name: string; at: number; rhsAt: number; isVar: boolean }[] = initializedDeclarators(code).filter((d) => boxNames.has(d.name));
+        const declSites: { name: string; at: number; rhsAt: number; isVar: boolean; hasInit: boolean }[] = initializedDeclarators(code).filter((d) => boxNames.has(d.name));
         for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(\s*(const|let|var)\s+([A-Za-z_$][\w$]*)\s+(?:of|in)\b/g)) {
           const kind = m[1] as string;
           const name = m[2] as string;
           if (!boxNames.has(name)) continue;
           const at = (m.index ?? 0) + m[0].indexOf(kind);
           const nameAt = (m.index ?? 0) + m[0].indexOf(name);
-          declSites.push({ name, at, rhsAt: nameAt + name.length, isVar: kind === "var" });
+          declSites.push({ name, at, rhsAt: nameAt + name.length, isVar: kind === "var", hasInit: true });
         }
         declSites.sort((a, b) => a.at - b.at);
         const declsByName = new Map<string, Site[]>();
         for (const d of declSites) {
           const list = declsByName.get(d.name) ?? [];
-          list.push({ at: d.at, rhsAt: d.rhsAt, isVar: d.isVar });
+          list.push({ at: d.at, rhsAt: d.rhsAt, isVar: d.isVar, hasInit: d.hasInit });
           declsByName.set(d.name, list);
         }
         const assignsByName = new Map<string, AssignSite[]>();
@@ -1837,14 +1897,14 @@ export const SCENE_RULES: Rule[] = [
           callsByName.set(name, list);
         }
         const bindingsByName = new Map<string, BoxBinding[]>();
-        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false, fixedScope?: Block, op = "="): void => {
+        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false, fixedScope?: Block, op = "=", hasInit = true): void => {
           const key = (self ? "this." : "") + name;
           const list = bindingsByName.get(key) ?? [];
           if (list.some((b) => b.at === at)) return;
           // only the assignment's own value decides: in semicolon-free source a later `new Box3()` in the next
           // statement must not turn this binding into one
           const rhs = code.slice(rhsAt, rhsAt + 200).trimStart();
-          const isBox = op === "=" && /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
+          const isBox = op === "=" && hasInit && /^\(*\s*new\s+(?:[\w$]+\.)?Box3\s*\(/.test(rhs);
           // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
           // overwrite the outer binding
           const paramScope = self ? undefined : parameterScopeAt(params, at);
@@ -1901,7 +1961,7 @@ export const SCENE_RULES: Rule[] = [
         for (const n of boxNames) {
           for (const at of paramSites.get(n) ?? []) addBinding(n, at, false, at + n.length, true);
           for (const d of destructuredByName.get(n) ?? []) addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar);
-          for (const d of declsByName.get(n) ?? []) addBinding(n, d.at, false, d.rhsAt, true, d.isVar);
+          for (const d of declsByName.get(n) ?? []) addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true);
           for (const c of catchByName.get(n) ?? []) addBinding(n, c.at, false, c.at + n.length, true, false, c.scope);
           for (const a of assignsByName.get(n) ?? []) addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op);
           for (const a of destructuredAssignsByName.get(n) ?? []) addBinding(n, a.at, false, a.at + n.length);
