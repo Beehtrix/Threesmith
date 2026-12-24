@@ -233,23 +233,50 @@ function maskJsxText(text: string): string {
     let changed = false;
     // Every real JSX tag in the masked view. Tags inside strings or templates are already blanked in jsMasked.
     const tags: JsxTag[] = [];
+    const maskAttributeJsx = (container: JsxTag): void => {
+      let braces = 0;
+      let exprStart = -1;
+      for (let i = container.start + 1; i < container.end - 1; i++) {
+        const ch = jsMasked[i] as string;
+        if (ch === "{") {
+          if (braces === 0) exprStart = i + 1;
+          braces++;
+          continue;
+        }
+        if (ch === "}" && braces > 0) {
+          braces--;
+          if (braces === 0 && exprStart >= 0) {
+            const inner = current.slice(exprStart, i);
+            if (inner.includes("<")) {
+              const nested = maskJsxText(inner);
+              if (nested !== inner) {
+                for (let k = 0; k < inner.length; k++) {
+                  if (nested[k] !== inner[k]) {
+                    out[exprStart + k] = nested[k] as string;
+                    changed = true;
+                  }
+                }
+              }
+            }
+            exprStart = -1;
+          }
+        }
+      }
+    };
     for (let i = 0; i < current.length; i++) {
       if (jsMasked[i] !== "<") continue;
       const tag = jsxTagAtStart(current, i);
       if (!tag) continue;
       if (isTypeArgumentList(current, i, tag)) continue;
       tags.push(tag);
+      maskAttributeJsx(tag);
       i = tag.end - 1;
     }
     const tagByEnd = new Map<number, { tag: JsxTag; index: number }>();
-    const closeIndices = new Map<string, number[]>();
+    const lastCloseIndex = new Map<string, number>();
     tags.forEach((tag, index) => {
       tagByEnd.set(tag.end, { tag, index });
-      if (tag.kind === "close") {
-        const list = closeIndices.get(tag.name) ?? [];
-        list.push(index);
-        closeIndices.set(tag.name, list);
-      }
+      if (tag.kind === "close") lastCloseIndex.set(tag.name, index);
     });
     // Pair open and close tags so each nested element restores its parent's brace depth.
     const pairedOpen = new Set<number>();
@@ -274,7 +301,7 @@ function maskJsxText(text: string): string {
     let rangeStart = -1;
     tags.forEach((tag, index) => {
       if (tag.kind === "open") {
-        if (!(closeIndices.get(tag.name) ?? []).some((closeIndex) => closeIndex > index)) return;
+        if ((lastCloseIndex.get(tag.name) ?? -1) <= index) return;
         if (!stack.length) rangeStart = tag.end;
         stack.push(tag.name);
       } else if (tag.kind === "close") {
@@ -2130,6 +2157,37 @@ export const SCENE_RULES: Rule[] = [
           for (const a of assignsByName.get(n) ?? []) addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op);
           for (const a of destructuredAssignsByName.get(n) ?? []) addBinding(n, a.at, false, a.at + n.length);
           for (const a of thisAssignsByName.get(n) ?? []) addBinding(n, a.at, true, a.rhsAt, false, false, undefined, a.op);
+        }
+        // Vue v-for and Svelte {#each} aliases shadow a same-named binding from the component script.
+        const templateAliases: { name: string; at: number }[] = [];
+        const addAliasNames = (pattern: string, base: number): void => {
+          for (const id of pattern.matchAll(/[A-Za-z_$][\w$]*/g)) {
+            const name = id[0];
+            if (boxNames.has(name)) templateAliases.push({ name, at: base + (id.index ?? 0) });
+          }
+        };
+        if (/\.vue$/i.test(f.path)) {
+          for (const m of f.text.matchAll(/\bv-for\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+            const val = m[1] ?? m[2] ?? "";
+            if (!val) continue;
+            const valStart = (m.index ?? 0) + m[0].length - val.length - 1;
+            const alias = val.split(/\s+(?:in|of)\s+/)[0] ?? val;
+            addAliasNames(alias, valStart);
+          }
+        } else if (/\.svelte$/i.test(f.path)) {
+          for (const m of f.text.matchAll(/\{#each\b[\s\S]*?\bas\s+([^}]*)\}/g)) {
+            const alias = m[1] ?? "";
+            if (!alias) continue;
+            const base = (m.index ?? 0) + m[0].length - alias.length - 1;
+            addAliasNames(alias, base);
+          }
+        }
+        for (const alias of templateAliases) {
+          const list = bindingsByName.get(alias.name) ?? [];
+          if (!list.some((b) => b.at === alias.at)) {
+            list.push({ name: alias.name, at: alias.at, start: 0, end: code.length, box: false, self: false, field: false });
+            bindingsByName.set(alias.name, list);
+          }
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;

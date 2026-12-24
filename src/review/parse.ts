@@ -131,7 +131,7 @@ export function esc(s: string): string {
 /** The variable a `new X(...)` at `at` is assigned to (`const x = new X(`, `x = new X(`, `this.x = new X(`). */
 export function assignedName(text: string, at: number): string | undefined {
   const before = text.slice(Math.max(0, at - 120), at);
-  const m = /(?:(?:const|let|var)\s+|this\.|\b)([A-Za-z_$][\w$]*)\s*(?::\s*[\w$.<>[\]]+\s*)?=\s*$/.exec(before);
+  const m = /(?:(?:const|let|var)\s+|this\.|\b)([A-Za-z_$][\w$]*)\s*(?::\s*[\w$.<>[\]]+\s*)?=\s*\(*\s*$/.exec(before);
   return m?.[1];
 }
 

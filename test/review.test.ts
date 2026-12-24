@@ -821,6 +821,30 @@ describe("missing-target-arg: strings and chained calls", () => {
     const findings = reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg");
     expect(findings.map((f) => f.line)).toEqual([2]);
   });
+
+  it("discovers a Box3 binding through grouping parentheses", () => {
+    const body = "const box = (new THREE.Box3());\nbox.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([4]);
+  });
+
+  it("masks JSX text inside element-valued attributes", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return <div children={<span>mesh.getWorldPosition()</span>} />;\n" +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("lets Vue v-for and Svelte each aliases shadow a script Box3", () => {
+    const head = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst panels = [{ getSize: () => 1 }];\n";
+    const vue = "<script setup>\n" + head + "</script>\n<template>\n  <p v-for=\"box in panels\">{{ box.getSize() }}</p>\n</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    const svelte = "<script>\n" + head + "</script>\n{#each panels as box}\n  <p>{box.getSize()}</p>\n{/each}\n";
+    expect(reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
