@@ -712,6 +712,47 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings.map((f) => f.line)).toEqual([4]);
   });
 
+  it("skips literals inside JSX attribute expression containers", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return <p title={'}'}>mesh.getWorldPosition()</p>;\n" +
+      "}\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("masks many separate JSX roots without rescanning open ranges", () => {
+    const roots = "<p>hi</p>".repeat(12000);
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return [" + roots + "];\n" +
+      "}\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("keeps private class fields out of lexical assignment resolution", () => {
+    const body = "const box = { getSize: () => 1 };\nclass B { #box = new THREE.Box3(); }\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("treats function-valued static class fields as static", () => {
+    const body =
+      "class B {\n" +
+      "  box = new THREE.Box3();\n" +
+      "  static box = { getSize: () => 1 };\n" +
+      "  static read = function () { return this.box.getSize(); };\n" +
+      "}\n" +
+      "B.read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
   it("recognizes optional chaining in targetless-call matches", () => {
     expect(hits("const box = new THREE.Box3();\nbox?.getSize();\n").map((f) => f.line)).toEqual([4]);
     expect(hits("const box = new THREE.Box3();\nbox.getSize?.();\n").map((f) => f.line)).toEqual([4]);

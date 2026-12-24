@@ -166,6 +166,24 @@ function jsxTagEnd(text: string, start: number): number {
       i++;
       continue;
     }
+    if (braces > 0 && (c === '"' || c === "'" || c === "`")) {
+      // JavaScript literals inside `{...}` attribute expressions must not
+      // open an attribute string or close the brace depth.
+      const quote = c;
+      i++;
+      while (i < text.length) {
+        if (text[i] === "\\") i += 2;
+        else if (text[i] === quote) {
+          i++;
+          break;
+        } else if (quote !== "`" && text[i] === "\n") {
+          break;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
     if (c === "{") {
       braces++;
       i++;
@@ -319,6 +337,7 @@ function maskJsxText(text: string): string {
     // `<b>` stays text even when the element is itself inside an outer `{...}` expression.
     let braces = 0;
     const savedBraces: number[] = [];
+    let rangeCursor = 0;
     for (let index = 0; index < tags.length; index++) {
       const tag = tags[index] as JsxTag;
       if (pairedOpen.has(index)) {
@@ -328,7 +347,9 @@ function maskJsxText(text: string): string {
         braces = savedBraces.length ? (savedBraces.pop() as number) : braces;
       }
       const close = tag.end - 1;
-      if (tag.kind !== "open" && !openRanges.some((r) => close >= r.start && close < r.end)) continue;
+      while (rangeCursor < openRanges.length && (openRanges[rangeCursor] as { end: number }).end <= close) rangeCursor++;
+      const range = rangeCursor < openRanges.length ? openRanges[rangeCursor] : undefined;
+      if (tag.kind !== "open" && !(range && close >= range.start && close < range.end)) continue;
       const start = tag.end;
       const contentEnd = index + 1 < tags.length ? (tags[index + 1] as JsxTag).start : current.length;
       for (let i = start; i < contentEnd; i++) {
@@ -1071,6 +1092,7 @@ function thisIsInstance(code: string, blocks: Block[], at: number): boolean {
     // a `{` after `)` opens a function or method body, which rebinds `this`; `=>` and control blocks do not
     if (!isFunctionBody(code, b.start)) continue;
     if (isStaticMethodBody(code, b.start)) return false;
+    if (inStaticInitialization(code, blocks, at)) return false;
     const parent = blocks.filter((p) => p.start < b.start && p.end > b.end).sort((a, b) => a.end - a.start - (b.end - b.start))[0];
     return Boolean(parent && isClassBlock(code, parent.start));
   }
@@ -2003,7 +2025,7 @@ export const SCENE_RULES: Rule[] = [
           declsByName.set(d.name, list);
         }
         const assignsByName = new Map<string, AssignSite[]>();
-        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
+        for (const m of code.matchAll(/(?<![#\w$.])([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const list = assignsByName.get(name) ?? [];
@@ -2068,7 +2090,7 @@ export const SCENE_RULES: Rule[] = [
           const since = before.slice(sep + 1);
           return /^\s*(?:(?:public|private|protected|static|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
         };
-        for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\??:\s*[\w$.<>\[\]|&,\s]+?(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
+        for (const m of code.matchAll(/(?<![#\w$.])([A-Za-z_$][\w$]*)\s*\??:\s*[\w$.<>\[\]|&,\s]+?(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const at = m.index ?? 0;
