@@ -1777,6 +1777,49 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(performance.now() - started).toBeLessThan(3000);
   });
 
+  it("reuses parsed signatures when classifying nested function bodies", () => {
+    const source =
+      "import * as THREE from 'three';\n" + "function f(x = ".repeat(8000) + "0" + ") {}".repeat(8000) + "\n";
+    const started = performance.now();
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("keeps v-pre content out of executable Vue ranges", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      "<p v-pre>{{ box.getSize() }}</p>\n" +
+      '<p v-pre><span :title="box.getSize()">{{ box.getSize() }}</span></p>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("resolves catch-var initializers against the catch binding", () => {
+    expect(
+      hits("var box = { getSize: () => 1 };\ntry { throw null; } catch (box) { var box = new THREE.Box3(); }\nbox.getSize();\n"),
+    ).toEqual([]);
+  });
+
+  it("preserves Box3 provenance for Box3-valued &&= assignments", () => {
+    expect(hits("let box = new THREE.Box3();\nbox &&= new THREE.Box3();\nbox.getSize();\n").map((f) => f.line)).toEqual([5]);
+    expect(hits("let box = new THREE.Box3();\nbox &&= null;\nbox.getSize();\n")).toEqual([]);
+  });
+
+  it("keeps slot-prop aliases out of component attribute scopes", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '<Child :title="box.getSize()" v-slot="{ box }">{{ box.getSize() }}</Child>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+    const template =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '<Child><template #default="{ box }"><span :title="box.getSize()">{{ box.getSize() }}</span></template></Child>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": template }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

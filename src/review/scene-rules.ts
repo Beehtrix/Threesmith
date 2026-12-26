@@ -745,16 +745,38 @@ function maskComponent(text: string, vue: boolean): string {
   }
   // markup tag ranges: Vue `{{ ... }}` interpolations are evaluated only in template text, not in static attributes
   const inTag = new Uint8Array(text.length);
+  // `v-pre` disables compilation for its element and descendants: interpolations and directives there are literal
+  const inVPre = new Uint8Array(text.length);
   if (vue) {
-    let pos = 0;
-    while (pos < text.length) {
-      const lt = text.indexOf("<", pos);
-      if (lt < 0) break;
-      const tag = jsxTagAtStart(text, lt, scan);
-      if (tag) {
-        for (let i = tag.start; i < tag.end; i++) inTag[i] = 1;
-        pos = tag.end;
-      } else pos = lt + 1;
+    const tags = tagRangesOf(text, scan);
+    for (const tag of tags) {
+      for (let i = tag.start; i < tag.end; i++) inTag[i] = 1;
+    }
+    const closeEnds = new Map<number, number>();
+    const stacks = new Map<string, number[]>();
+    for (const tag of tags) {
+      if (tag.name === "") continue;
+      if (tag.kind === "open") {
+        const stack = stacks.get(tag.name) ?? [];
+        stack.push(tag.start);
+        stacks.set(tag.name, stack);
+      } else if (tag.kind === "close") {
+        const start = stacks.get(tag.name)?.pop();
+        if (start !== undefined) closeEnds.set(start, tag.end);
+      }
+    }
+    const diff = new Int32Array(text.length + 1);
+    for (const tag of tags) {
+      if (tag.name === "" || (tag.kind !== "open" && tag.kind !== "self")) continue;
+      if (!/(?:^|\s)v-pre(?=\s|=|\/|>|$)/.test(text.slice(tag.start, tag.end))) continue;
+      const end = tag.kind === "self" ? tag.end : (closeEnds.get(tag.start) ?? text.length);
+      diff[tag.start] = (diff[tag.start] as number) + 1;
+      diff[end] = (diff[end] as number) - 1;
+    }
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+      depth += diff[i] as number;
+      if (depth > 0) inVPre[i] = 1;
     }
   }
   // Vue bindings and directives (`:title="..."`, `v-if="..."`, `@click="..."`) hold executable JavaScript
@@ -763,7 +785,7 @@ function maskComponent(text: string, vue: boolean): string {
   const keep = new Uint8Array(text.length);
   // true only for an offset inside an actual opening or self-closing tag, not rendered text that spells a directive
   const inOpeningTag = (at: number, end: number): boolean => {
-    if (inComment[at] || inScript[at]) return false;
+    if (inComment[at] || inScript[at] || inVPre[at]) return false;
     const host = tagContaining(text, at, scan);
     return (
       !!host &&
@@ -785,9 +807,10 @@ function maskComponent(text: string, vue: boolean): string {
   if (vue) {
     // Vue evaluates only `{{ ... }}` interpolations and directive values in a template, not single braces
     for (const m of text.matchAll(/\{\{([\s\S]*?)\}\}/g)) {
+      if (inVPre[m.index ?? 0]) continue;
       const from = (m.index ?? 0) + 2;
       const to = (m.index ?? 0) + m[0].length - 2;
-      for (let i = from; i < to && i < keep.length; i++) if (!inComment[i] && !inTag[i]) keep[i] = 1;
+      for (let i = from; i < to && i < keep.length; i++) if (!inComment[i] && !inTag[i] && !inVPre[i]) keep[i] = 1;
     }
   }
   const blank = (a: number, b: number): void => {
@@ -1353,6 +1376,10 @@ interface ParamIndex {
   defaults: Map<number, number>;
   /** TypeScript constructor parameter properties: `constructor(public box = ...) {}` assigns `this.box`. */
   ctorProps: { name: string; at: number; rhsAt: number }[];
+  /** Non-arrow function bodies, with whether they are a constructor or a static method body. */
+  bodies: Map<number, { ctor: boolean; stat: boolean }>;
+  /** Block starts that open a function scope (function bodies and block-bodied arrows). */
+  scopes: Set<number>;
 }
 
 /** True when an expression can continue after the line break at `nl` (no automatic semicolon here). */
@@ -1844,6 +1871,8 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
   const ordinary = new Map<number, Block>();
   const defaults = new Map<number, number>();
   const ctorProps: { name: string; at: number; rhsAt: number }[] = [];
+  const bodies = new Map<number, { ctor: boolean; stat: boolean }>();
+  const scopes = new Set<number>();
   for (const m of code.matchAll(/\(/g)) {
     const open = m.index ?? 0;
     const before = code.slice(Math.max(0, open - 20), open);
@@ -1858,17 +1887,38 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     const scope = { start: open, end: bodyScope.end };
     const isCtor = /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 30), open));
     ranges.push({ open, close, scope, body: bodyScope });
+    if (blockAtStart(blocks, bodyScope.start) === bodyScope) {
+      scopes.add(bodyScope.start);
+      if (!body.arrow) {
+        bodies.set(bodyScope.start, {
+          ctor: /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 20), open)),
+          stat: isStaticMethodAtOpen(code, open),
+        });
+      }
+    }
     let depth = 0;
     let segStart = open + 1;
     for (let i = open + 1; i <= close; i++) {
       const c = code[i];
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") depth--;
+      if (i < close && (c === "(" || c === "[" || c === "{")) {
+        // a nested group (a nested function, object or array in a default value) holds no top-level
+        // parameter comma: jump over it so overlapping nested signatures stay linear
+        const nestedEnd = closeOf(code, i);
+        if (nestedEnd > i && nestedEnd <= close) {
+          i = nestedEnd;
+          continue;
+        }
+        depth++;
+        continue;
+      }
+      if (i < close && (c === ")" || c === "]" || c === "}")) {
+        depth--;
+        continue;
+      }
       if (i === close || (c === "," && depth === 0)) {
-        const seg = code.slice(segStart, i);
-        const lead = seg.search(/\S/);
-        if (lead >= 0) {
-          let p = segStart + lead;
+        let p = segStart;
+        while (p < i && /\s/.test(code[p] as string)) p++;
+        if (p < i) {
           if (code.startsWith("...", p)) {
             p += 3;
             while (p < i && /\s/.test(code[p] as string)) p++;
@@ -1878,15 +1928,17 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
             if (patClose >= 0 && patClose < i) registerBindingPattern(code, p, patClose + 1, scope, ordinary, undefined, defaults);
             else registerBindingPattern(code, p, i, scope, ordinary, undefined, defaults);
           } else {
-            const pm = /^\s*((?:(?:public|private|protected|readonly|override)\s+)+)?(?:\.\.\.)?([\w$]+)/.exec(seg);
+            const pm = /^((?:(?:public|private|protected|readonly|override)\s+)+)?(?:\.\.\.)?([\w$]+)/.exec(
+              code.slice(p, Math.min(i, p + 240)),
+            );
             if (pm) {
               const name = pm[2]!;
-              const at = segStart + pm[0].length - name.length;
+              const at = p + pm[0].length - name.length;
               ordinary.set(at, scope);
               // a default initializer (`box = ...`, or `box: THREE.Box3 = new THREE.Box3()`) belongs to the parameter
               let defAt: number | undefined;
               let angle = 0;
-              for (let k = segStart + pm[0].length; k < i; k++) {
+              for (let k = p + pm[0].length; k < i; k++) {
                 const ck = code[k] as string;
                 if (ck === "(" || ck === "{" || ck === "[") {
                   const close = closeOf(code, k);
@@ -1927,7 +1979,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     while (j < code.length && /\s/.test(code[j] as string)) j++;
     ordinary.set(identAt, arrowBodyScope(code, blocks, j));
   }
-  return { ranges, ordinary, defaults, ctorProps };
+  return { ranges, ordinary, defaults, ctorProps, bodies, scopes };
 }
 
 /** The function-body scope of a parameter list that contains `at`, if one does. */
@@ -1999,12 +2051,17 @@ function isStaticBlock(code: string, start: number): boolean {
   return /\bstatic\s*$/.test(code.slice(Math.max(0, start - 20), start));
 }
 
+/** True when the parameter list at `open` belongs to a `static` method: its `this` is the constructor. */
+function isStaticMethodAtOpen(code: string, open: number): boolean {
+  const key = String.raw`(?:\[[^\[\]\n]+\]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#?[\w$]+)`;
+  return new RegExp(String.raw`\bstatic\s+(?:(?:async|get|set|override|public|private|protected)\s+)*${key}\s*$`).test(code.slice(Math.max(0, open - 120), open));
+}
+
 /** True when the method body at `start` is `static`: its `this` is the constructor, not the instance. */
 function isStaticMethodBody(code: string, start: number): boolean {
   const open = parenBefore(code, start);
   if (open < 0) return false;
-  const key = String.raw`(?:\[[^\[\]\n]+\]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#?[\w$]+)`;
-  return new RegExp(String.raw`\bstatic\s+(?:(?:async|get|set|override|public|private|protected)\s+)*${key}\s*$`).test(code.slice(Math.max(0, open - 120), open));
+  return isStaticMethodAtOpen(code, open);
 }
 
 /** True when `at` is inside an instance field initializer, which runs before the constructor body. */
@@ -2970,6 +3027,12 @@ export const SCENE_RULES: Rule[] = [
         // unrelated same-named variable in another scope a Box3
         const blocks = blocksOf(code);
         const params = buildParamIndex(code, blocks);
+        // function-body metadata comes from that one signature pass, so scope filters never rescan a signature
+        const fnBodyAt = (start: number): boolean => params.bodies.has(start);
+        const fnScopeAt = (start: number): boolean =>
+          params.scopes.has(start) || /=>\s*$/.test(code.slice(Math.max(0, start - 12), start));
+        const ctorBodyAt = (start: number): boolean => params.bodies.get(start)?.ctor === true;
+        const staticBodyAt = (start: number): boolean => params.bodies.get(start)?.stat === true;
         const arrowScopes: Block[] = [];
         for (const m of code.matchAll(/=>/g)) {
           let j = (m.index ?? 0) + 2;
@@ -3046,11 +3109,11 @@ export const SCENE_RULES: Rule[] = [
           blocks.filter((b) => isStaticBlock(code, b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
         );
         const funcBlockIdx = buildIntervalIndex(
-          blocks.filter((b) => isFunctionScopeBlock(code, b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
+          blocks.filter((b) => fnScopeAt(b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
         );
         const varIdx = buildIntervalIndex(
           blocks
-            .filter((b) => isFunctionScopeBlock(code, b.start) || isStaticBlock(code, b.start))
+            .filter((b) => fnScopeAt(b.start) || isStaticBlock(code, b.start))
             .map((b) => ({ start: b.start, end: b.end, value: b })),
         );
         const arrowIdx = buildIntervalIndex(arrowScopes.map((b) => ({ start: b.start, end: b.end, value: b })));
@@ -3078,7 +3141,7 @@ export const SCENE_RULES: Rule[] = [
         const loopScopeAt = (at: number): Block | undefined => loopIdx.at(at);
         const inActiveConstructor = (at: number): boolean => {
           const fn = functionScopeAt(at);
-          return fn !== undefined && isConstructorBody(code, fn.start);
+          return fn !== undefined && ctorBodyAt(fn.start);
         };
         // Each class member's start offset and whether it is `static`, indexed once so a write does not rescan
         // the class body from its opening brace.
@@ -3130,11 +3193,11 @@ export const SCENE_RULES: Rule[] = [
           // A parameter default runs inside its own function: a nested ordinary function rebinds `this`
           // before its parameter list, so inspect that function body, not only the enclosing method body.
           const pb = paramBodyAt(at);
-          const chain = pb && isFunctionBody(code, pb.start) ? blockIdx.chain(pb.start, true) : blockIdx.chain(at);
+          const chain = pb && fnBodyAt(pb.start) ? blockIdx.chain(pb.start, true) : blockIdx.chain(at);
           for (let i = 0; i < chain.length; i++) {
             const b = chain[i] as Block;
-            if (!isFunctionBody(code, b.start)) continue;
-            if (isStaticMethodBody(code, b.start)) return false;
+            if (!fnBodyAt(b.start)) continue;
+            if (staticBodyAt(b.start)) return false;
             if (inStaticInit(at)) return false;
             const parent = chain[i + 1];
             return Boolean(parent && isClassBlock(code, parent.start));
@@ -3252,7 +3315,7 @@ export const SCENE_RULES: Rule[] = [
           catchByName.set(c.name, list);
         }
         // sorted by start offset: blocks come inner-first, and firstBlockAfter needs ascending order
-        const fnBodyBlocks = blocks.filter((b) => isFunctionScopeBlock(code, b.start)).sort((a, b) => a.start - b.start);
+        const fnBodyBlocks = blocks.filter((b) => fnScopeAt(b.start)).sort((a, b) => a.start - b.start);
         const classBodyBlocks = blocks.filter((b) => isClassBlock(code, b.start)).sort((a, b) => a.start - b.start);
         const firstBlockAfter = (list: Block[], pos: number): Block | undefined => {
           let lo = 0;
@@ -3488,9 +3551,11 @@ export const SCENE_RULES: Rule[] = [
           const list = bindingsByName.get(key) ?? [];
           // only the assignment's own value decides: in semicolon-free source a later `new Box3()` in the next
           // statement must not turn this binding into one. `??=` and `||=` on a known Box3 never run: a Box3
-          // is non-null and truthy, so they keep the earlier Box3 provenance.
+          // is non-null and truthy, so they keep the earlier Box3 provenance. A known Box3 is truthy too, so a
+          // `&&=` runs its right-hand side and keeps Box3 provenance only when that right-hand side is a Box3.
           let keepsBox = false;
-          if (op === "??=" || op === "||=") {
+          if (op === "??=" || op === "||=" || op === "&&=") {
+            let priorBox = false;
             if (self) {
               const own = bindingsByName.get(key) ?? [];
               for (let i = own.length - 1; i >= 0; i--) {
@@ -3501,14 +3566,15 @@ export const SCENE_RULES: Rule[] = [
                   at <= b.end &&
                   !(b.fn && !fnContains(b.fn, at))
                 ) {
-                  keepsBox = b.box;
+                  priorBox = b.box;
                   break;
                 }
               }
             } else {
               // same execution-context filter as the read resolver, answered from the scope index
-              keepsBox = priorLogicalBox(key, at, functionScopeAt(at));
+              priorBox = priorLogicalBox(key, at, functionScopeAt(at));
             }
+            keepsBox = op === "&&=" ? priorBox && isBox3Initializer(code, rhsAt) : priorBox;
           }
           const isBox = (op === "=" && hasInit && isBox3Initializer(code, rhsAt)) || keepsBox;
           // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
@@ -3610,6 +3676,17 @@ export const SCENE_RULES: Rule[] = [
         };
         // which function bodies own a parameter of each name, indexed once so a `var` redeclaration
         // does not scan every same-named parameter in the file
+        // innermost catch binding of this name whose body contains `at`, so a `var` initializer inside the
+        // catch assigns the catch parameter instead of overwriting the function-scoped variable
+        const catchScopeAt = (name: string, at: number): Block | undefined => {
+          let best: Block | undefined;
+          for (const c of catchByName.get(name) ?? []) {
+            if (at > c.scope.start && at < c.scope.end && (!best || c.scope.end - c.scope.start < best.end - best.start)) {
+              best = c.scope;
+            }
+          }
+          return best;
+        };
         const paramOwnerKeys = new Map<string, Set<string>>();
         for (const [name, sites] of paramSites) {
           const keys = new Set<string>();
@@ -3622,8 +3699,13 @@ export const SCENE_RULES: Rule[] = [
         for (const n of boxNames) {
           const ops: { at: number; run: () => void }[] = [];
           for (const site of paramSites.get(n) ?? []) ops.push({ at: site.at, run: () => addBinding(n, site.at, false, site.rhsAt, true) });
-          for (const d of destructuredByName.get(n) ?? []) ops.push({ at: d.declAt, run: () => addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar) });
+          for (const d of destructuredByName.get(n) ?? [])
+            ops.push({
+              at: d.declAt,
+              run: () => addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar, d.isVar ? catchScopeAt(n, d.declAt) : undefined),
+            });
           for (const d of declsByName.get(n) ?? []) {
+            let catchScope: Block | undefined;
             if (d.isVar) {
               // a `var` binding is hoisted to the start of its owning function or script scope: it shadows an
               // outer binding of the same name from there on, separately from any initializer at the declaration.
@@ -3632,8 +3714,13 @@ export const SCENE_RULES: Rule[] = [
               const hasParam = paramOwnerKeys.get(n)?.has(`${vs.start}|${vs.end}`) ?? false;
               if (!hasParam) ops.push({ at: d.at, run: () => addShadow(n, vs.start, true, vs) });
               if (d.hasInit === false) continue;
+              // `catch (box) { var box = ... }`: the var binding hoists, but the initializer assigns the catch parameter
+              catchScope = catchScopeAt(n, d.at);
             }
-            ops.push({ at: d.at, run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true) });
+            ops.push({
+              at: d.at,
+              run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, catchScope, "=", d.hasInit ?? true),
+            });
           }
           for (const c of catchByName.get(n) ?? []) ops.push({ at: c.at, run: () => addBinding(n, c.at, false, c.at + n.length, true, false, c.scope) });
           for (const a of assignsByName.get(n) ?? [])
@@ -3664,6 +3751,7 @@ export const SCENE_RULES: Rule[] = [
           }
         };
         let vueElementEnds: Map<number, number> | undefined;
+        let vueElementContentEnds: Map<number, number> | undefined;
         const vueElementRange = (at: number): { start: number; end: number } => {
           const tag = tagContaining(f.text, at);
           if (!tag) return { start: 0, end: code.length };
@@ -3672,23 +3760,22 @@ export const SCENE_RULES: Rule[] = [
             // Pair every opening tag with its matching closing tag in one pass, so nested component slots
             // do not each rescan their descendants.
             vueElementEnds = new Map();
+            vueElementContentEnds = new Map();
             const stacks = new Map<string, number[]>();
-            let pos = 0;
-            while (pos < f.text.length) {
-              const next = f.text.indexOf("<", pos);
-              if (next < 0) break;
-              const t = jsxTagAtStart(f.text, next);
-              if (t && t.name !== "") {
-                if (t.kind === "open") {
-                  const stack = stacks.get(t.name) ?? [];
-                  stack.push(t.start);
-                  stacks.set(t.name, stack);
-                } else if (t.kind === "close") {
-                  const start = stacks.get(t.name)?.pop();
-                  if (start !== undefined) vueElementEnds.set(start, t.end);
+            const tags = tagRangesOf(f.text);
+            for (const t of tags) {
+              if (t.name === "") continue;
+              if (t.kind === "open") {
+                const stack = stacks.get(t.name) ?? [];
+                stack.push(t.start);
+                stacks.set(t.name, stack);
+              } else if (t.kind === "close") {
+                const start = stacks.get(t.name)?.pop();
+                if (start !== undefined) {
+                  vueElementEnds.set(start, t.end);
+                  vueElementContentEnds.set(start, t.start);
                 }
               }
-              pos = next + 1;
             }
           }
           return { start: tag.start, end: vueElementEnds.get(tag.start) ?? code.length };
@@ -3760,7 +3847,11 @@ export const SCENE_RULES: Rule[] = [
               continue;
             const valStart = matchStart + m[0].length - val.length - 1;
             const range = vueElementRange(valStart);
-            addAliasNames(val, valStart, range.start, range.end);
+            // slot props exist only inside the slot function, not while evaluating the component's own
+            // attributes, so the alias scope is the element content between its opening and closing tags
+            const contentEnd = vueElementContentEnds?.get(host.start) ?? range.end;
+            const contentStart = host.end;
+            if (contentStart < contentEnd) addAliasNames(val, valStart, contentStart, contentEnd);
           }
         } else if (/\.svelte$/i.test(f.path)) {
           for (const m of f.text.matchAll(/\{#each\b[\s\S]*?\bas\s+([^}]*)\}/g)) {
