@@ -1077,6 +1077,43 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(performance.now() - started).toBeLessThan(3000);
   });
 
+  it("does not treat type-argument lists as JSX tags inside JSX text", () => {
+    const source = head + "const ui = <div>hello<div>world</div>mesh.getWorldPosition()</div>;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("preserves Box3 provenance across skipped nullish and logical fallback assignments", () => {
+    for (const op of ["??=", "||="]) {
+      const body = `let box = new THREE.Box3();\nbox ${op} new THREE.Box3();\nbox.getSize();\n`;
+      expect(hits(body).map((f) => f.line)).toEqual([5]);
+    }
+    const field =
+      "class B { box = new THREE.Box3(); constructor() { this.box ??= new THREE.Box3(); } read() { return this.box.getSize(); } }\n" +
+      "new B().read();\n";
+    expect(hits(field).map((f) => f.line)).toEqual([3]);
+  });
+
+  it("ends the Vue v-for opener search and ignores template comments", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst panels = [];\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <!-- v-for="box in panels" -->\n' +
+      "  <p>{{ box.getSize() }}</p>\n" +
+      "</template>\n";
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([8]);
+  });
+
+  it("does not rescan the write history for unrelated method calls", () => {
+    let body = "let box = new THREE.Box3();\n";
+    const line = "box = new THREE.Box3(); box.makeEmpty();\n";
+    for (let i = 0; i < 24000; i++) body += line;
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

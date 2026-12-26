@@ -391,7 +391,8 @@ function maskJsxText(text: string): string {
         }
         if (c === "<") {
           const tag = jsxTagAtStart(text, i);
-          if (tag && !isTypeArgumentList(text, i, tag)) {
+          // already inside JSX text: a `<` starts a tag, never a JavaScript type-argument list
+          if (tag) {
             if (tag.kind !== "close") scanTagAttrs(tag);
             if (tag.kind === "open") {
               openNames.set(tag.name, (openNames.get(tag.name) ?? 0) + 1);
@@ -2645,8 +2646,24 @@ export const SCENE_RULES: Rule[] = [
           if (seenBinding(key, at)) return;
           const list = bindingsByName.get(key) ?? [];
           // only the assignment's own value decides: in semicolon-free source a later `new Box3()` in the next
-          // statement must not turn this binding into one
-          const isBox = op === "=" && hasInit && isBox3Initializer(code, rhsAt);
+          // statement must not turn this binding into one. `??=` and `||=` on a known Box3 never run: a Box3
+          // is non-null and truthy, so they keep the earlier Box3 provenance.
+          let keepsBox = false;
+          if (op === "??=" || op === "||=") {
+            if (self) {
+              const own = bindingsByName.get(key) ?? [];
+              for (let i = own.length - 1; i >= 0; i--) {
+                const b = own[i] as BoxBinding;
+                if (b.at < at && b.start <= at && at <= b.end) {
+                  keepsBox = b.box;
+                  break;
+                }
+              }
+            } else {
+              keepsBox = activeBinding(name, at)?.box === true;
+            }
+          }
+          const isBox = (op === "=" && hasInit && isBox3Initializer(code, rhsAt)) || keepsBox;
           // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
           // overwrite the outer binding
           const paramScope = self ? undefined : paramAt(at);
@@ -2764,11 +2781,12 @@ export const SCENE_RULES: Rule[] = [
         const vueElementRange = (at: number): { start: number; end: number } => {
           let open = f.text.lastIndexOf("<", at);
           let tag = open >= 0 ? jsxTagAtStart(f.text, open) : undefined;
-          while (open >= 0 && !(tag && tag.start < at && tag.end > at)) {
+          // stop at offset zero: lastIndexOf("<", -1) returns zero again and would loop forever
+          while (open > 0 && !(tag && tag.start < at && tag.end > at)) {
             open = f.text.lastIndexOf("<", open - 1);
             tag = open >= 0 ? jsxTagAtStart(f.text, open) : undefined;
           }
-          if (!tag) return { start: 0, end: code.length };
+          if (!tag || !(tag.start < at && tag.end > at)) return { start: 0, end: code.length };
           if (tag.kind !== "open" || tag.name === "") return { start: tag.start, end: tag.end };
           let depth = 1;
           let pos = tag.end;
@@ -2809,7 +2827,19 @@ export const SCENE_RULES: Rule[] = [
           for (const m of f.text.matchAll(/\bv-for\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
             const val = m[1] ?? m[2] ?? "";
             if (!val) continue;
-            const valStart = (m.index ?? 0) + m[0].length - val.length - 1;
+            const matchStart = m.index ?? 0;
+            // only a real opening-tag attribute: skip template comments and text that spell `v-for=`
+            const lt = f.text.lastIndexOf("<", matchStart);
+            const host = lt >= 0 ? jsxTagAtStart(f.text, lt) : undefined;
+            if (
+              !host ||
+              host.name === "" ||
+              (host.kind !== "open" && host.kind !== "self") ||
+              matchStart < host.start ||
+              matchStart + m[0].length > host.end
+            )
+              continue;
+            const valStart = matchStart + m[0].length - val.length - 1;
             const alias = val.split(/\s+(?:in|of)\s+/)[0] ?? val;
             const range = vueElementRange(valStart);
             addAliasNames(alias, valStart, range.start, range.end);
@@ -2837,37 +2867,99 @@ export const SCENE_RULES: Rule[] = [
             bindingsByName.set(alias.name, list);
           }
         }
-        const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
-          let best: BoxBinding | undefined;
-          const initializerRead = inInstanceInitializerI(at);
-          const constructorRead = inActiveConstructor(at);
-          const callFn = functionScopeAt(at);
-          for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
-            if (at < b.start || at > b.end) continue;
-            // a write inside a function or method body only applies where that function runs; it must not
-            // override an enclosing-scope call merely because its source offset is earlier
-            if (!b.field && b.fn && (at < b.fn.start || at > b.fn.end)) continue;
-            // a field initializer read runs before the constructor body, so a later constructor write does not apply
-            if (initializerRead && b.init === "constructor") continue;
-            // field initializers run in source order, so a later field initializer write has not run yet
-            if (initializerRead && b.init === "field" && b.at > at) continue;
-            // a read inside the active constructor runs before a later assignment in that constructor
-            if (constructorRead && b.init === "constructor" && b.at > at) continue;
-            // source order only decides when the write and read run in the same execution context; a captured
-            // variable can be reassigned after a function is declared but before the function runs
-            const sameContext =
-              (b.fn === undefined && callFn === undefined) ||
-              (b.fn !== undefined && callFn !== undefined && b.fn.start === callFn.start && b.fn.end === callFn.end);
-            if (!b.field && b.at > at && sameContext) continue;
-            const narrower = best !== undefined && b.end - b.start < best.end - best.start;
-            const sameSpan = best !== undefined && b.end - b.start === best.end - best.start;
-            const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 3);
-            // fields initialize before the constructor body, and a method-local write runs after both regardless of textual order
-            const earlierPhase = sameSpan && best !== undefined && rank(b) !== rank(best) && rank(b) > rank(best);
-            const later = sameSpan && best !== undefined && rank(b) === rank(best) && b.at > best.at;
-            if (best === undefined || narrower || earlierPhase || later) best = b;
+        type BoxGroup = {
+          start: number;
+          end: number;
+          field: boolean;
+          init?: "field" | "constructor";
+          fn?: Block;
+          entries: BoxBinding[];
+        };
+        const boxResolvers = new Map<
+          string,
+          (at: number, initializerRead: boolean, constructorRead: boolean, callFn: Block | undefined) => BoxBinding | undefined
+        >();
+        // Group writes by scope, function and phase once, with their offsets sorted, so a read finds its binding
+        // with a binary search inside each containing group instead of scanning the whole write history.
+        const resolverFor = (list: BoxBinding[]) => {
+          const groupMap = new Map<string, BoxGroup>();
+          for (const b of list) {
+            const gk = `${b.start}|${b.end}|${b.fn ? b.fn.start : -1}|${b.fn ? b.fn.end : -1}|${b.field ? 1 : 0}|${b.init ?? "-"}`;
+            let g = groupMap.get(gk);
+            if (!g) {
+              g = { start: b.start, end: b.end, field: b.field, entries: [] };
+              if (b.init) g.init = b.init;
+              if (b.fn) g.fn = b.fn;
+              groupMap.set(gk, g);
+            }
+            g.entries.push(b);
           }
-          return best;
+          const groups = [...groupMap.values()];
+          for (const g of groups) g.entries.sort((x, y) => x.at - y.at);
+          const index =
+            groups.length > 1
+              ? buildIntervalIndex(groups.map((g) => ({ start: g.start, end: g.end, value: g })))
+              : undefined;
+          const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 3);
+          return (at: number, initializerRead: boolean, constructorRead: boolean, callFn: Block | undefined): BoxBinding | undefined => {
+            const containing = index ? index.chain(at, true) : groups.filter((g) => g.start <= at && at <= g.end);
+            let best: BoxBinding | undefined;
+            for (const g of containing) {
+              // a write inside a function or method body only applies where that function runs; it must not
+              // override an enclosing-scope call merely because its source offset is earlier
+              if (!g.field && g.fn && (at < g.fn.start || at > g.fn.end)) continue;
+              // a field initializer read runs before the constructor body, so a later constructor write does not apply
+              if (initializerRead && g.init === "constructor") continue;
+              // source order only decides when the write and read run in the same execution context; a captured
+              // variable can be reassigned after a function is declared but before the function runs
+              const sameContext =
+                g.fn === undefined
+                  ? callFn === undefined
+                  : callFn !== undefined && g.fn.start === callFn.start && g.fn.end === callFn.end;
+              // phase and source-order limits only keep writes at or before the read
+              let limitAt = Infinity;
+              if (!g.field && sameContext) limitAt = at;
+              if (initializerRead && g.init === "field") limitAt = Math.min(limitAt, at);
+              if (constructorRead && g.init === "constructor") limitAt = Math.min(limitAt, at);
+              let lo = 0;
+              let hi = g.entries.length - 1;
+              let k = -1;
+              while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if ((g.entries[mid] as BoxBinding).at <= limitAt) {
+                  k = mid;
+                  lo = mid + 1;
+                } else hi = mid - 1;
+              }
+              if (k < 0) continue;
+              const cand = g.entries[k] as BoxBinding;
+              if (best === undefined) {
+                best = cand;
+                continue;
+              }
+              const spanCand = cand.end - cand.start;
+              const spanBest = best.end - best.start;
+              if (spanCand < spanBest) best = cand;
+              else if (spanCand === spanBest) {
+                // fields initialize before the constructor body, and a method-local write runs after both regardless of textual order
+                const candRank = rank(cand);
+                const bestRank = rank(best);
+                if (candRank !== bestRank ? candRank > bestRank : cand.at > best.at) best = cand;
+              }
+            }
+            return best;
+          };
+        };
+        const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
+          const key = (self ? "this." : "") + name;
+          const list = bindingsByName.get(key);
+          if (!list) return undefined;
+          let resolve = boxResolvers.get(key);
+          if (!resolve) {
+            resolve = resolverFor(list);
+            boxResolvers.set(key, resolve);
+          }
+          return resolve(at, inInstanceInitializerI(at), inActiveConstructor(at), functionScopeAt(at));
         };
         // Object3D methods: these names are specific to three
         for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {
@@ -2886,19 +2978,21 @@ export const SCENE_RULES: Rule[] = [
           }
         }
         // Box3 methods that return the same (or a new) Box3, so a fluent chain keeps a Box3 receiver.
-        const followBoxChain = (from: number, recv: string): void => {
+        const chainNext = /\s*(?:\?\.|\.)\s*([\w$]+)\s*(?:\?\.)?\s*\(/y;
+        const followBoxChain = (from: number, recv: string, isBox: () => boolean): void => {
           let at = from;
           while (at >= 0) {
-            const next = /^\s*(?:\?\.|\.)\s*([\w$]+)\s*(?:\?\.)?\s*\(/.exec(code.slice(at + 1));
+            chainNext.lastIndex = at + 1;
+            const next = chainNext.exec(code);
             if (!next) break;
             const open = at + 1 + next[0].length - 1;
             const close = closeOf(code, open);
             if (close < 0) break;
             const method = next[1] as string;
             if ((method === "getSize" || method === "getCenter") && !code.slice(open + 1, close).trim()) {
-              // at the method name, not the `)` of the call before it: the line, and the inline disable comments
-              // that run.ts checks against it, belong to the call that has no argument
-              box(method, recv, at + 1 + next[0].indexOf(method));
+              // resolve the receiver only when the chain ends in a targetless call, so unrelated method calls
+              // do not rescan a long write history; report at the method name, not the `)` of the call before it
+              if (isBox()) box(method, recv, at + 1 + next[0].indexOf(method));
               break;
             }
             if (!BOX_RETURNING.has(method)) break;
@@ -2908,7 +3002,7 @@ export const SCENE_RULES: Rule[] = [
         // new Box3( ... ).setFromObject( x ).getSize()
         for (const m of code.matchAll(newRe("Box3"))) {
           const close = closeOf(code, (m.index ?? 0) + m[0].length - 1);
-          if (close >= 0) followBoxChain(close, "box");
+          if (close >= 0) followBoxChain(close, "box", () => true);
         }
         // box.setFromObject( x ).getSize() on a tracked Box3 variable
         for (const m of code.matchAll(/(?<![\w$.#])(this\.)?([A-Za-z_$][\w$]*)\s*(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*\(/g)) {
@@ -2919,9 +3013,8 @@ export const SCENE_RULES: Rule[] = [
           const self = Boolean(m[1]);
           const at = m.index ?? 0;
           if (self && !thisIsInstanceI(at)) continue;
-          if (!resolveBox(name, at, self)?.box) continue;
           const close = closeOf(code, at + m[0].length - 1);
-          if (close >= 0) followBoxChain(close, name);
+          if (close >= 0) followBoxChain(close, name, () => resolveBox(name, at, self)?.box === true);
         }
       }
     },
