@@ -1211,6 +1211,53 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(fn)).toEqual([]);
   });
 
+  it("indexes named-expression body scopes for many function expressions", () => {
+    let body = "const box = new THREE.Box3();\n";
+    for (let i = 0; i < 4000; i++) body += `const f${i} = function box() {};\n`;
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("keeps comments after a divided function expression masked", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const n = function f() {} / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    expect(reviewFiles({ "a.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
+  it("rejects relational expressions before JSX text mode", () => {
+    const source = head + "if (arr[0]<threshold && ready>0) {}\nmesh.getWorldPosition();\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("tracks constructor parameter properties as instance fields", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "class C { constructor(public box = new THREE.Box3()) {} read() { return this.box.getSize(); } }\n" +
+      "new C().read();\n";
+    const findings = reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([2]);
+  });
+
+  it("shadows a script Box3 with Vue slot props", () => {
+    const head = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + head + "</script>\n<template>\n" +
+      '  <Child v-slot="{ box }">{{ box.getSize() }}</Child>\n' +
+      "  <p>{{ box.getSize() }}</p>\n" +
+      "</template>\n";
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([7]);
+  });
+
+  it("treats backslashes literally in quoted JSX attributes", () => {
+    const source = head + "const ui = <p title='C:\\'>hi</p>; mesh.getWorldPosition();\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([3]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

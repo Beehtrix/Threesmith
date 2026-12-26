@@ -79,7 +79,32 @@ function closesBlockBrace(src: string, close: number): boolean {
     if (/\b(?:if|while|for(?:\s+await)?|with|switch|catch)\s*$/.test(before)) return true;
     // a function or method signature: `function f() {`, `m() {`, `constructor() {`
     const p = paren - 1;
-    return p >= 0 && /[A-Za-z_$)\]]/.test(src[p] as string) && !/\b(?:return|typeof|void|await|yield|delete|in|of|new)\s*$/.test(before);
+    if (p < 0 || !/[A-Za-z_$)\]]/.test(src[p] as string)) return false;
+    if (/\b(?:return|typeof|void|await|yield|delete|in|of|new)\s*$/.test(before)) return false;
+    // `const n = function f() {} / 2`: a function expression body is an expression, so `/` divides it
+    const head = src.slice(Math.max(0, paren - 100), paren);
+    const fm = /\bfunction\s*\*?(?:\s+[A-Za-z_$][\w$]*)?\s*$/.exec(head);
+    if (fm) {
+      let at = paren - fm[0].length - 1;
+      let expr = false;
+      for (;;) {
+        while (at >= 0 && /\s/.test(src[at] as string)) at--;
+        if (at < 0) break;
+        if (src.slice(Math.max(0, at - 5), at + 1) === "async") {
+          at -= 6;
+          continue;
+        }
+        const beforeFn = src[at] as string;
+        expr = "=([,:?&|!+-*/%^~<>".includes(beforeFn);
+        if (/[A-Za-z_$]/.test(beforeFn)) {
+          const w = /([A-Za-z_$][\w$]*)$/.exec(src.slice(Math.max(0, at - 20), at + 1))?.[1];
+          expr = Boolean(w && /^(?:return|yield|await|throw|case|default|typeof|void|new|in|of)$/.test(w));
+        }
+        break;
+      }
+      return !expr;
+    }
+    return true;
   }
   if (prev === ">") return false; // `=> {` arrow body
   const word = /([A-Za-z_$][\w$]*)$/.exec(src.slice(Math.max(0, k - 20), k + 1))?.[1];

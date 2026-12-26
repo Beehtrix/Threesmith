@@ -195,11 +195,8 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
       // a quoted attribute value may hold `>` (or `<`) that is not the end of the tag
       const quote = c;
       i++;
-      // JSX attribute strings may span lines; a newline does not end them
-      while (i < text.length && text[i] !== quote) {
-        if (text[i] === "\\") i++;
-        i++;
-      }
+      // JSX attribute strings may span lines and treat backslashes literally; a newline does not end them
+      while (i < text.length && text[i] !== quote) i++;
       if (i >= text.length) return -1;
       i++;
       continue;
@@ -290,6 +287,21 @@ function isTypeArgumentList(text: string, start: number, tag: JsxTag): boolean {
   return false;
 }
 
+/** True when `<...>` at `start` begins a JSX element in expression position, not a relational comparison. */
+function jsxStartContext(text: string, start: number): boolean {
+  let k = start - 1;
+  while (k >= 0 && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k--;
+  if (k < 0) return true;
+  const c = text[k] as string;
+  if (c === "\n" || "{};,:=(!?&|~+-*[".includes(c)) return true;
+  if (c === ">" && text[k - 1] === "=") return true; // `=> <div/>`
+  if (/[A-Za-z_$]/.test(c)) {
+    const word = /([A-Za-z_$][\w$]*)$/.exec(text.slice(Math.max(0, k - 20), k + 1))?.[1];
+    return Boolean(word && /^(?:return|default|case|yield|await|else|do|throw|new|typeof|void|in|of)$/.test(word));
+  }
+  return false;
+}
+
 /** Blank JSX text nodes while keeping `{...}` expression containers executable, in one linear pass. */
 function maskJsxText(text: string): string {
   const out = text.split("");
@@ -323,10 +335,7 @@ function maskJsxText(text: string): string {
         // cannot read a closing attribute quote as a new opener
         const quote = c;
         let k = j + 1;
-        while (k < stop && text[k] !== quote) {
-          if (text[k] === "\\") k++;
-          k++;
-        }
+        while (k < stop && text[k] !== quote) k++;
         const last = Math.min(k, stop - 1);
         for (let p = j; p <= last; p++) blank(p);
         j = k < stop ? k + 1 : stop;
@@ -414,7 +423,7 @@ function maskJsxText(text: string): string {
       }
       if (c === "<") {
         const tag = jsxTagAtStart(text, i, regexes);
-        if (tag && !isTypeArgumentList(text, i, tag)) {
+        if (tag && jsxStartContext(text, i) && !isTypeArgumentList(text, i, tag)) {
           if (tag.kind === "self") {
             scanTagAttrs(tag);
             i = tag.end;
@@ -734,6 +743,8 @@ interface ParamIndex {
   ordinary: Map<number, Block>;
   /** Offset of a parameter name -> start of its default initializer. */
   defaults: Map<number, number>;
+  /** TypeScript constructor parameter properties: `constructor(public box = ...) {}` assigns `this.box`. */
+  ctorProps: { name: string; at: number; rhsAt: number }[];
 }
 
 /** True when an expression can continue after the line break at `nl` (no automatic semicolon here). */
@@ -1221,6 +1232,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
   const ranges: ParamRange[] = [];
   const ordinary = new Map<number, Block>();
   const defaults = new Map<number, number>();
+  const ctorProps: { name: string; at: number; rhsAt: number }[] = [];
   for (const m of code.matchAll(/\(/g)) {
     const open = m.index ?? 0;
     const before = code.slice(Math.max(0, open - 20), open);
@@ -1233,6 +1245,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     if (!bodyScope) continue;
     // a parameter shadows the outer name from the signature on, so later default initializers see it too
     const scope = { start: open, end: bodyScope.end };
+    const isCtor = /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 30), open));
     ranges.push({ open, close, scope });
     let depth = 0;
     let segStart = open + 1;
@@ -1254,11 +1267,13 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
             if (patClose >= 0 && patClose < i) registerBindingPattern(code, p, patClose + 1, scope, ordinary, undefined, defaults);
             else registerBindingPattern(code, p, i, scope, ordinary, undefined, defaults);
           } else {
-            const pm = /^\s*(?:(?:public|private|protected|readonly|override)\s+)*(?:\.\.\.)?([\w$]+)/.exec(seg);
+            const pm = /^\s*((?:(?:public|private|protected|readonly|override)\s+)+)?(?:\.\.\.)?([\w$]+)/.exec(seg);
             if (pm) {
-              const at = segStart + pm[0].length - pm[1]!.length;
+              const name = pm[2]!;
+              const at = segStart + pm[0].length - name.length;
               ordinary.set(at, scope);
               // a default initializer (`box = ...`, or `box: THREE.Box3 = new THREE.Box3()`) belongs to the parameter
+              let defAt: number | undefined;
               let angle = 0;
               for (let k = segStart + pm[0].length; k < i; k++) {
                 const ck = code[k] as string;
@@ -1282,9 +1297,12 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
                   code[k - 1] !== ">"
                 ) {
                   defaults.set(at, k + 1);
+                  defAt = k + 1;
                   break;
                 }
               }
+              // `constructor(public box = ...)` also writes `this.box` when the constructor runs
+              if (isCtor && pm[1]) ctorProps.push({ name, at: bodyScope.start + 1, rhsAt: defAt ?? at + name.length });
             }
           }
         }
@@ -1298,7 +1316,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     while (j < code.length && /\s/.test(code[j] as string)) j++;
     ordinary.set(identAt, arrowBodyScope(code, blocks, j));
   }
-  return { ranges, ordinary, defaults };
+  return { ranges, ordinary, defaults, ctorProps };
 }
 
 /** The function-body scope of a parameter list that contains `at`, if one does. */
@@ -2586,6 +2604,21 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: c.at, scope: c.scope });
           catchByName.set(c.name, list);
         }
+        const fnBodyBlocks = blocks.filter((b) => isFunctionScopeBlock(code, b.start));
+        const classBodyBlocks = blocks.filter((b) => isClassBlock(code, b.start));
+        const firstBlockAfter = (list: Block[], pos: number): Block | undefined => {
+          let lo = 0;
+          let hi = list.length - 1;
+          let ans: Block | undefined;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if ((list[mid] as Block).start > pos) {
+              ans = list[mid];
+              hi = mid - 1;
+            } else lo = mid + 1;
+          }
+          return ans;
+        };
         const shadowSitesByName = new Map<string, { at: number; hoisted: boolean; scope: Block }[]>();
         const addShadowSite = (name: string, at: number, hoisted: boolean, scope: Block = scopeAtI(at)): void => {
           if (!boxNames.has(name)) return;
@@ -2605,10 +2638,7 @@ export const SCENE_RULES: Rule[] = [
           const open = idx + m[0].length - 1;
           const close = closeOf(code, open);
           if (close < 0 || !boxNames.has(name)) continue;
-          let scope: Block | undefined;
-          for (const b of blocks) {
-            if (b.start > close && isFunctionScopeBlock(code, b.start) && (!scope || b.start < scope.start)) scope = b;
-          }
+          const scope = firstBlockAfter(fnBodyBlocks, close);
           if (scope) addShadowSite(name, idx, true, scope);
         }
         for (const m of code.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)(?=\s*(?:\{|extends\b))/g)) {
@@ -2621,10 +2651,7 @@ export const SCENE_RULES: Rule[] = [
           }
           // a named class expression binds its name inside its own class body only
           if (!boxNames.has(name)) continue;
-          let scope: Block | undefined;
-          for (const b of blocks) {
-            if (b.start > idx && isClassBlock(code, b.start) && (!scope || b.start < scope.start)) scope = b;
-          }
+          const scope = firstBlockAfter(classBodyBlocks, idx);
           if (scope) addShadowSite(name, idx, false, scope);
         }
         const thisAssignsByName = new Map<string, AssignSite[]>();
@@ -2677,6 +2704,12 @@ export const SCENE_RULES: Rule[] = [
           const list = thisAssignsByName.get(name) ?? [];
           list.push({ at, rhsAt: at + m[0].length, op: m[2] as string });
           thisAssignsByName.set(name, list);
+        }
+        for (const p of params.ctorProps) {
+          if (!boxNames.has(p.name)) continue;
+          const list = thisAssignsByName.get(p.name) ?? [];
+          list.push({ at: p.at, rhsAt: p.rhsAt, op: "=" });
+          thisAssignsByName.set(p.name, list);
         }
         const callsByName = new Map<string, { index: number; self: boolean; method: string; at: number }[]>();
         for (const m of code.matchAll(/(?<![\w$.#])(this\.)?([A-Za-z_$][\w$]*)\s*(?:\?\.|\.)\s*(getSize|getCenter)\s*(?:\?\.)?\s*\(\s*\)/g)) {
@@ -2947,6 +2980,24 @@ export const SCENE_RULES: Rule[] = [
             const alias = val.split(/\s+(?:in|of)\s+/)[0] ?? val;
             const range = vueElementRange(valStart);
             addAliasNames(alias, valStart, range.start, range.end);
+          }
+          for (const m of f.text.matchAll(/\b(?:v-slot(?::[\w.-]+)?|#[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+            const val = m[1] ?? m[2] ?? "";
+            if (!val) continue;
+            const matchStart = m.index ?? 0;
+            const lt = f.text.lastIndexOf("<", matchStart);
+            const host = lt >= 0 ? jsxTagAtStart(f.text, lt) : undefined;
+            if (
+              !host ||
+              host.name === "" ||
+              (host.kind !== "open" && host.kind !== "self") ||
+              matchStart < host.start ||
+              matchStart + m[0].length > host.end
+            )
+              continue;
+            const valStart = matchStart + m[0].length - val.length - 1;
+            const range = vueElementRange(valStart);
+            addAliasNames(val, valStart, range.start, range.end);
           }
         } else if (/\.svelte$/i.test(f.path)) {
           for (const m of f.text.matchAll(/\{#each\b[\s\S]*?\bas\s+([^}]*)\}/g)) {
