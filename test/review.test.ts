@@ -1313,6 +1313,40 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "App.svelte": svelteAlias }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
   });
 
+  it("finishes on unicode alias patterns and regex defaults", () => {
+    const script = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <Child v-slot="{ café }">{{ mesh.getWorldPosition() }}</Child>\n' +
+      '  <Child v-slot="{ foo = /,/.source }">{{ mesh.getWorldPosition() }}</Child>\n' +
+      "</template>\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(performance.now() - started).toBeLessThan(3000);
+    expect(findings.map((f) => f.line)).toEqual([6, 7]);
+  });
+
+  it("does not read a .with() member call as a with statement", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const n = [0].with(0, 2) / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    expect(reviewFiles({ "a.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
+  it("keeps interpolations visible when markup text holds a URL", () => {
+    const script = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      "  <p>https://example.test {{ mesh.getWorldPosition() }}</p>\n" +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+    const svelte = "<script>\n" + script + "</script>\n<p>https://example.test {mesh.getWorldPosition()}</p>\n";
+    expect(reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([5]);
+    const commented =
+      "<script setup>\n" + script + "// mesh.getWorldPosition()\n</script>\n<template><p>ok</p></template>\n";
+    expect(reviewFiles({ "App.vue": commented }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

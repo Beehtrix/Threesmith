@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assignedName, buildExports, callArgs, closeOf, esc, legacy, loopBodies, splitTop, usesOf, whole } from "./parse.js";
-import { regexEnd, regexScan, type RegexScan, type SourceFile } from "./source.js";
+import { regexEnd, regexScan, stripComments, type RegexScan, type SourceFile } from "./source.js";
 import type { Ctx, Report, Rule } from "./types.js";
 
 /**
@@ -516,6 +516,7 @@ function maskComponent(text: string, vue: boolean): string {
     }
   };
   let last = 0;
+  const scripts: { from: number; to: number }[] = [];
   for (const m of text.matchAll(/<script\b[^>]*>/gi)) {
     const open = m.index ?? 0;
     const from = open + m[0].length;
@@ -526,15 +527,24 @@ function maskComponent(text: string, vue: boolean): string {
       last = text.length;
       break;
     }
+    scripts.push({ from, to });
     last = to;
   }
   blank(last, text.length);
+  // start from raw source: markup text (a URL's `//`, a JSX-looking `/*`) must not be read as a JS comment;
+  // comments inside the script blocks themselves are blanked here, on their own
+  for (const s of scripts) {
+    const cleaned = stripComments(text.slice(s.from, s.to));
+    for (let k = 0; k < cleaned.length; k++) {
+      if (cleaned[k] !== text[s.from + k] && out[s.from + k] !== "\n") out[s.from + k] = " ";
+    }
+  }
   return out.join("");
 }
 
 /** Masked code with non-executable markup text removed for HTML, JSX/TSX, Vue and Svelte files. */
 function executableCode(path: string, text: string): string {
-  if (/\.html?$/i.test(path)) return maskStrings(scriptOnly(text));
+  if (/\.html?$/i.test(path)) return maskStrings(stripComments(scriptOnly(text)));
   if (/\.[jt]sx$/i.test(path)) return maskStrings(maskJsxText(text));
   if (/\.(?:vue|svelte)$/i.test(path)) return maskStrings(maskComponent(text, /\.vue$/i.test(path)));
   return maskStrings(text);
@@ -595,7 +605,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
     while (i < n && /\s/.test(pattern[i] as string)) i++;
   };
   const ident = (): { name: string; at: number } | undefined => {
-    const m = /^[A-Za-z_$][\w$]*/.exec(pattern.slice(i));
+    const m = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/u.exec(pattern.slice(i));
     if (!m) return undefined;
     const id = { name: m[0], at: i };
     i += m[0].length;
@@ -607,6 +617,25 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
     while (i < n && pattern[i] !== q) i += pattern[i] === "\\" ? 2 : 1;
     if (i < n) i++;
   };
+  const skipRegex = (): void => {
+    let j = i + 1;
+    let inClass = false;
+    while (j < n) {
+      const c = pattern[j] as string;
+      if (c === "\n") break;
+      if (c === "\\") j++;
+      else if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      else if (c === "/" && !inClass) {
+        j++;
+        while (j < n && /[a-z]/i.test(pattern[j] as string)) j++;
+        i = j;
+        return;
+      }
+      j++;
+    }
+    i = j;
+  };
   // skip a default value or computed key up to a stop character at the current nesting depth
   const skipExpr = (): void => {
     let depth = 0;
@@ -615,6 +644,26 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
       if (c === "'" || c === '"' || c === "`") {
         skipString();
         continue;
+      }
+      if (c === "/") {
+        const d = pattern[i + 1];
+        if (d === "/") {
+          while (i < n && pattern[i] !== "\n") i++;
+          continue;
+        }
+        if (d === "*") {
+          const e = pattern.indexOf("*/", i + 2);
+          i = e < 0 ? n : e + 2;
+          continue;
+        }
+        // a regex literal in a default value can hold a comma or a brace: skip it whole
+        let k = i - 1;
+        while (k >= 0 && /\s/.test(pattern[k] as string)) k--;
+        const prev = k < 0 ? "=" : (pattern[k] as string);
+        if ("=(,:[!&|?{};+-*%^~<>".includes(prev)) {
+          skipRegex();
+          continue;
+        }
       }
       if (c === "(" || c === "[" || c === "{") depth++;
       else if (c === ")" || c === "]" || c === "}") {
@@ -631,6 +680,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
       i++;
       ws();
       while (i < n && pattern[i] !== "}") {
+        const before = i;
         ws();
         if (pattern.startsWith("...", i)) {
           i += 3;
@@ -661,6 +711,8 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
         ws();
         if (pattern[i] === ",") i++;
         ws();
+        // odd characters must not stall the loop: the parser advances even on syntax it does not know
+        if (i <= before) i = before + 1;
       }
       if (pattern[i] === "}") i++;
     } else if (c === "[" || c === "(") {
@@ -668,6 +720,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
       i++;
       ws();
       while (i < n && pattern[i] !== close) {
+        const before = i;
         patternAt();
         ws();
         if (pattern[i] === "=") {
@@ -677,6 +730,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
         ws();
         if (pattern[i] === ",") i++;
         ws();
+        if (i <= before) i = before + 1;
       }
       if (pattern[i] === close) i++;
     } else if (pattern.startsWith("...", i)) {
@@ -2450,7 +2504,7 @@ export const SCENE_RULES: Rule[] = [
       for (const f of ctx.three) {
         // same offsets as f.text: string contents blanked so a call written inside a string is not reported,
         // code inside a template's ${ ... } kept, because that code runs, and HTML/JSX markup text blanked
-        const code = executableCode(f.path, /\.[jt]sx$/i.test(f.path) ? f.raw : f.text);
+        const code = executableCode(f.path, /\.[jt]sx$/i.test(f.path) || /\.(?:vue|svelte|html?)$/i.test(f.path) ? f.raw : f.text);
         // a Box3 variable counts only in the file that creates it, and only when the constructor is real code
         const boxNames = new Set<string>();
         for (const m of code.matchAll(newRe("Box3"))) {

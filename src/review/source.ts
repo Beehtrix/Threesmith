@@ -173,7 +173,15 @@ function delimiterIndex(src: string): DelimiterIndex {
       continue;
     }
     if (c === "(" || c === "{" || c === "[") {
-      const isControl = c === "(" && /\b(?:if|while|for(?:\s+await)?|with)\s*$/.test(src.slice(Math.max(0, i - 20), i));
+      // `.with(` and `?.with(` are method calls, not the `with` statement
+      let isControl = false;
+      if (c === "(") {
+        const kw = /\b(?:if|while|for(?:\s+await)?|with)\s*$/.exec(src.slice(Math.max(0, i - 20), i));
+        if (kw) {
+          const before = i - kw[0].length - 1;
+          isControl = before < 0 || (src[before] !== "." && src[before] !== "?" && src[before] !== "#");
+        }
+      }
       const isBlock = c === "{" && braceOpensBlock(src, i, match);
       stack.push({ open: i, ch: c, control: isControl, block: isBlock });
     } else if (c === ")" || c === "}" || c === "]") {
