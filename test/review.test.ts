@@ -1709,6 +1709,42 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
   });
 
+  it("keeps the Svelte each collection expression outside the alias scope", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst items = [];\n";
+    const svelte =
+      "<script>\n" + script + "</script>\n" + "{#each [box.getSize()] as box}{box.getSize()}{/each}\n";
+    const findings = reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([6]);
+    const key =
+      "<script>\n" + script + "</script>\n" + "{#each items as box (box.getSize())}{box.getSize()}{/each}\n";
+    expect(reviewFiles({ "App.svelte": key }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("ends unbraced loop scopes at compound statement bodies", () => {
+    const loopHead = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const loopHits = (body: string) =>
+      reviewFiles({ "main.js": loopHead + body }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(loopHits("for (const box of []) switch (0) {} box.getSize();\n").map((f) => f.line)).toEqual([3]);
+    expect(loopHits("for (const box of []) try {} catch {} box.getSize();\n").map((f) => f.line)).toEqual([3]);
+    expect(loopHits("for (const box of []) label: {} box.getSize();\n").map((f) => f.line)).toEqual([3]);
+  });
+
+  it("indexes parameter ownership before checking var redeclarations", () => {
+    let body = "const box = new THREE.Box3();\n";
+    for (let i = 0; i < 16000; i++) body += `function f${i}(box) { var box; }\n`;
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("keeps a class heritage call from hiding division after a class expression", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "function base() { return Object; }\n" +
+      "const n = new class extends base() { valueOf() { return 4; } } / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

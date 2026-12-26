@@ -87,6 +87,12 @@ function braceOpensBlock(src: string, open: number, match: Int32Array): boolean 
     if (paren < 0) return false;
     const before = src.slice(Math.max(0, paren - 30), paren);
     if (/(?:^|[^\w$.?#])(?:if|while|for(?:\s+await)?|with|switch|catch)\s*$/.test(before)) return true;
+    // `class A extends base() {`, `new class extends mixin(Base) {`: the `)` ends a heritage call, not a signature
+    const heritage = /(?<![\w$.])class\b[^{};]*\bextends\b[^{};]*$/.exec(src.slice(Math.max(0, paren - 500), paren));
+    if (heritage) {
+      const classAt = Math.max(0, paren - 500) + heritage.index + heritage[0].search(/\bclass\b/);
+      return classOpensBlock(src, classAt);
+    }
     // a function or method signature: `function f() {`, `m() {`, `constructor() {`
     const p = paren - 1;
     if (p < 0 || !/[A-Za-z_$)\]]/.test(src[p] as string)) return false;

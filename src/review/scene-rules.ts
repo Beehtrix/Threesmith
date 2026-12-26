@@ -1168,6 +1168,49 @@ function simpleStatementEnd(code: string, blocks: Block[], i: number): number {
   return code.length;
 }
 
+/** End offset of a `switch` or `try` statement at `at`, or undefined when `at` starts neither. */
+function compoundStatementEnd(code: string, at: number): number | undefined {
+  if (/^switch\b/.test(code.slice(at, at + 7))) {
+    const j = skipSpace(code, at + 6);
+    if (code[j] !== "(") return undefined;
+    const close = closeOf(code, j);
+    if (close < 0) return code.length;
+    const open = skipSpace(code, close + 1);
+    if (code[open] !== "{") return undefined;
+    const end = closeOf(code, open);
+    return end < 0 ? code.length : end + 1;
+  }
+  if (!/^try\b/.test(code.slice(at, at + 4))) return undefined;
+  let pos = skipSpace(code, at + 3);
+  if (code[pos] !== "{") return undefined;
+  let blockEnd = closeOf(code, pos);
+  if (blockEnd < 0) return code.length;
+  pos = blockEnd + 1;
+  for (;;) {
+    const k = skipSpace(code, pos);
+    if (/^catch\b/.test(code.slice(k, k + 6))) {
+      let j = skipSpace(code, k + 5);
+      if (code[j] === "(") {
+        const close = closeOf(code, j);
+        if (close < 0) return code.length;
+        j = skipSpace(code, close + 1);
+      }
+      if (code[j] !== "{") return pos;
+      const end = closeOf(code, j);
+      if (end < 0) return code.length;
+      pos = end + 1;
+      continue;
+    }
+    if (/^finally\b/.test(code.slice(k, k + 8))) {
+      const j = skipSpace(code, k + 7);
+      if (code[j] !== "{") return pos;
+      const end = closeOf(code, j);
+      return end < 0 ? code.length : end + 1;
+    }
+    return pos;
+  }
+}
+
 /** End offset (exclusive) of the statement that starts at `at`. */
 function statementEnd(code: string, blocks: Block[], at: number, cache?: Map<number, number>): number {
   // an explicit stack of pending `if` bodies: deeply nested unbraced `if (true) if (true) ...` stays iterative
@@ -1212,7 +1255,13 @@ function statementEnd(code: string, blocks: Block[], at: number, cache?: Map<num
             end = simpleStatementEnd(code, blocks, i);
           }
         } else {
-          end = simpleStatementEnd(code, blocks, i);
+          const compound = compoundStatementEnd(code, i);
+          const label = compound === undefined ? /^[A-Za-z_$][\w$]*\s*:(?!:)/.exec(code.slice(i, i + 80)) : null;
+          if (compound !== undefined) end = compound;
+          else if (label) {
+            pos = i + label[0].length;
+            continue;
+          } else end = simpleStatementEnd(code, blocks, i);
         }
       }
     }
@@ -3559,6 +3608,17 @@ export const SCENE_RULES: Rule[] = [
           markScope(name, binding.start, binding.end);
           indexLogicalBinding(name, binding);
         };
+        // which function bodies own a parameter of each name, indexed once so a `var` redeclaration
+        // does not scan every same-named parameter in the file
+        const paramOwnerKeys = new Map<string, Set<string>>();
+        for (const [name, sites] of paramSites) {
+          const keys = new Set<string>();
+          for (const site of sites) {
+            const pb = paramBodyAt(site.at);
+            if (pb) keys.add(`${pb.start}|${pb.end}`);
+          }
+          paramOwnerKeys.set(name, keys);
+        }
         for (const n of boxNames) {
           const ops: { at: number; run: () => void }[] = [];
           for (const site of paramSites.get(n) ?? []) ops.push({ at: site.at, run: () => addBinding(n, site.at, false, site.rhsAt, true) });
@@ -3569,10 +3629,7 @@ export const SCENE_RULES: Rule[] = [
               // outer binding of the same name from there on, separately from any initializer at the declaration.
               // A `var` that redeclares a parameter does not reset the parameter value, so keep that binding.
               const vs = varScopeI(d.at);
-              const hasParam = (paramSites.get(n) ?? []).some((site) => {
-                const pb = paramBodyAt(site.at);
-                return pb !== undefined && pb.start === vs.start && pb.end === vs.end;
-              });
+              const hasParam = paramOwnerKeys.get(n)?.has(`${vs.start}|${vs.end}`) ?? false;
               if (!hasParam) ops.push({ at: d.at, run: () => addShadow(n, vs.start, true, vs) });
               if (d.hasInit === false) continue;
             }
@@ -3699,7 +3756,9 @@ export const SCENE_RULES: Rule[] = [
             const alias = m[1] ?? "";
             if (!alias) continue;
             const base = (m.index ?? 0) + m[0].length - alias.length - 1;
-            addAliasNames(alias, base, m.index ?? 0, svelteEachEnd((m.index ?? 0) + m[0].length));
+            // the collection expression before `as` runs before the alias exists; the alias covers
+            // the key expression and the repeated block that follow it
+            addAliasNames(alias, base, base, svelteEachEnd((m.index ?? 0) + m[0].length));
           }
         }
         const seenAliases = new Set<string>();
