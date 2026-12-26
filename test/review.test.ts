@@ -886,6 +886,153 @@ describe("missing-target-arg: strings and chained calls", () => {
     const svelte = "<script>\n" + head + "</script>\n{#each panels as box}\n  <p>{box.getSize()}</p>\n{/each}\n";
     expect(reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
   });
+
+  it("ends Vue v-for and Svelte each alias scopes with their template block", () => {
+    const head = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst panels = [{ getSize: () => 1 }];\n";
+    const vue =
+      "<script setup>\n" + head + "</script>\n<template>\n" +
+      '  <p v-for="box in panels">{{ box.getSize() }}</p>\n' +
+      "  <p>{{ box.getSize() }}</p>\n" +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([8]);
+    const svelte =
+      "<script>\n" + head + "</script>\n" +
+      "{#each panels as box}\n" +
+      "  <p>{box.getSize()}</p>\n" +
+      "{/each}\n" +
+      "<p>{box.getSize()}</p>\n";
+    expect(reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([9]);
+  });
+
+  it("masks deeply nested JSX attribute containers without rescanning them", () => {
+    const depth = 400;
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return " + "<div children={".repeat(depth) + "<p>mesh.getWorldPosition()</p>" + "} />".repeat(depth) + ";\n" +
+      "}\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("pairs many nested JSX tags in linear time", () => {
+    const depth = 32000;
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return " + "<p>".repeat(depth) + "mesh.getWorldPosition()" + "</p>".repeat(depth) + ";\n" +
+      "}\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("does not resolve private members against outer Box3 bindings", () => {
+    const body =
+      "const box = new THREE.Box3();\n" +
+      "class B { #box = { getSize: () => 1 }; read() { return this.#box.getSize(); } }\n" +
+      "new B().read();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("recognizes TSX generic components with explicit type arguments", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return <Panel<THREE.Mesh>>mesh.getWorldPosition()</Panel>;\n" +
+      "}\n";
+    const findings = reviewFiles({ "App.tsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("indexes block-bodied arrow scopes without rescanning blocks", () => {
+    const body = "const f = " + "()=>{};".repeat(96000) + "\n";
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("ends unbraced loop scopes when the body statement ends", () => {
+    const body =
+      "const box = new THREE.Box3();\n" +
+      "for (const box of [{ getSize: () => 1 }]) if (true) { box.getSize(); }\n" +
+      "box.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([5]);
+  });
+
+  it("keeps literal braces in Vue attributes non-executable", () => {
+    const vue =
+      "<script setup>\n" +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "</script>\n" +
+      "<template>\n" +
+      '  <p title="{mesh.getWorldPosition()}"/>\n' +
+      "  <p>{{ mesh.getWorldPosition().x }}</p>\n" +
+      "</template>\n";
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([7]);
+  });
+
+  it("indexes Box3 assignment targets without rescanning write history", () => {
+    const body = "let box;\n" + "box = new THREE.Box3();\n".repeat(16000);
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("keeps JavaScript after JSX text with an apostrophe executable", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = <p>Player's position</p>;\n" +
+      "mesh.getWorldPosition();\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("registers destructuring declarators after a preceding declarator", () => {
+    const body =
+      "const box = new THREE.Box3();\n" +
+      "{ const n = 0, { box } = { box: { getSize: () => 1 } }; }\n" +
+      "box.getSize();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([5]);
+  });
+
+  it("invalidates class fields written through destructuring assignment", () => {
+    const body =
+      "class B {\n" +
+      "  box = new THREE.Box3();\n" +
+      "  reset() {\n" +
+      "    ({ box: this.box } = { box: { getSize: () => 1 } });\n" +
+      "    return this.box.getSize();\n" +
+      "  }\n" +
+      "}\n";
+    expect(hits(body)).toEqual([]);
+  });
+
+  it("keeps Box3 defaults on type-annotated parameters", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "function read(box: THREE.Box3 = new THREE.Box3()) { return box.getSize(); }\n" +
+      "read();\n";
+    const findings = reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([2]);
+  });
+
+  it("does not grant Box3 provenance when the initializer result is not a Box3", () => {
+    const body =
+      "const box = new THREE.Box3().isEmpty() ? { getSize: () => 1 } : { getSize: () => 2 };\n" +
+      "box.getSize();\n";
+    expect(hits(body)).toEqual([]);
+    expect(hits("const box = new THREE.Box3().setFromObject(mesh);\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
+  });
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
