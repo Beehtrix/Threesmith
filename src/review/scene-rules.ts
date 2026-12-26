@@ -309,53 +309,13 @@ function maskJsxText(text: string): string {
     }
     return i;
   };
-  let skipTemplate: (at: number, limit: number) => number;
-  const skipTemplateExpr = (at: number, limit: number): number => {
-    let i = at;
-    let depth = 1;
-    while (i < limit) {
-      const c = text[i] as string;
-      if (c === "'" || c === '"') {
-        i = skipString(i, limit);
-        continue;
-      }
-      if (c === "`") {
-        i = skipTemplate(i, limit);
-        continue;
-      }
-      if (c === "/" && text[i + 1] === "/") {
-        while (i < limit && text[i] !== "\n") i++;
-        continue;
-      }
-      if (c === "/" && text[i + 1] === "*") {
-        const close = text.indexOf("*/", i + 2);
-        i = close < 0 || close + 2 > limit ? limit : close + 2;
-        continue;
-      }
-      if (c === "{") depth++;
-      else if (c === "}") {
-        depth--;
-        if (depth === 0) return i + 1;
-      }
-      i++;
-    }
-    return i;
-  };
-  skipTemplate = (at: number, limit: number): number => {
-    let i = at + 1;
-    while (i < limit) {
-      const c = text[i] as string;
-      if (c === "\\") i += 2;
-      else if (c === "`") return i + 1;
-      else if (c === "$" && text[i + 1] === "{") i = skipTemplateExpr(i + 2, limit);
-      else i++;
-    }
-    return i;
-  };
   let scanJs: (start: number, limit: number, stopAtBrace: boolean) => number;
+  let scanTemplate: (at: number, limit: number) => number;
   const scanTagAttrs = (tag: JsxTag): void => {
-    let j = tag.start + 1;
-    const stop = tag.end - 1;
+    // blank the tag and attribute syntax (names, `=`, quotes and their values) so a prop like `box={box}`
+    // is not read as a lexical assignment; keep `{...}` expression containers executable
+    let j = tag.start;
+    const stop = tag.end;
     while (j < stop) {
       const c = text[j] as string;
       if (c === '"' || c === "'") {
@@ -377,6 +337,7 @@ function maskJsxText(text: string): string {
         j = next > j ? next : j + 1;
         continue;
       }
+      blank(j);
       j++;
     }
   };
@@ -397,7 +358,7 @@ function maskJsxText(text: string): string {
           const tag = jsxTagAtStart(text, i, regexes);
           // already inside JSX text: a `<` starts a tag, never a JavaScript type-argument list
           if (tag) {
-            if (tag.kind !== "close") scanTagAttrs(tag);
+            scanTagAttrs(tag);
             if (tag.kind === "open") {
               openNames.set(tag.name, (openNames.get(tag.name) ?? 0) + 1);
               open++;
@@ -434,7 +395,7 @@ function maskJsxText(text: string): string {
         continue;
       }
       if (c === "`") {
-        i = skipTemplate(i, limit);
+        i = scanTemplate(i, limit);
         continue;
       }
       if (c === "/") {
@@ -470,6 +431,21 @@ function maskJsxText(text: string): string {
         }
       }
       i++;
+    }
+    return i;
+  };
+  // template interpolation expressions run JavaScript (and JSX), so scan them with the JSX-aware scanner;
+  // template text stays as is and is blanked later by `maskStrings`
+  scanTemplate = (at: number, limit: number): number => {
+    let i = at + 1;
+    while (i < limit) {
+      const c = text[i] as string;
+      if (c === "\\") i += 2;
+      else if (c === "`") return i + 1;
+      else if (c === "$" && text[i + 1] === "{") {
+        const next = scanJs(i + 2, limit, true);
+        i = next > i + 2 ? next : i + 2;
+      } else i++;
     }
     return i;
   };
@@ -1448,6 +1424,8 @@ interface BoxBinding {
   name: string;
   /** Offset of the declaration or assignment. */
   at: number;
+  /** Offset where the binding takes effect for reads; an assignment starts after its right-hand side is evaluated. */
+  applyAt?: number;
   /** Enclosing block, so a same-named variable in another scope is a different binding. */
   start: number;
   end: number;
@@ -2515,6 +2493,31 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: d.at, rhsAt: d.rhsAt, isVar: d.isVar, hasInit: d.hasInit });
           declsByName.set(d.name, list);
         }
+        // End of the right-hand expression of an assignment: the replacement binding becomes visible only here,
+        // so reads inside `box = box.getSize()` still see the earlier binding.
+        const assignmentEnd = (from: number): number => {
+          let i = from;
+          let depth = 0;
+          while (i < code.length) {
+            const c = code[i] as string;
+            if (c === "'" || c === '"' || c === "`") {
+              i++;
+              while (i < code.length && code[i] !== c) {
+                if (code[i] === "\\") i++;
+                i++;
+              }
+              if (i < code.length) i++;
+              continue;
+            }
+            if (c === "(" || c === "[" || c === "{") depth++;
+            else if (c === ")" || c === "]" || c === "}") {
+              if (depth === 0) break;
+              depth--;
+            } else if (depth === 0 && (c === ";" || c === "\n" || c === ",")) break;
+            i++;
+          }
+          return i;
+        };
         const assignsByName = new Map<string, AssignSite[]>();
         for (const m of code.matchAll(/(?<![#\w$.])([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
@@ -2644,7 +2647,18 @@ export const SCENE_RULES: Rule[] = [
           if (!top || top.field || at <= top.start || at >= top.end) return undefined;
           return top;
         };
-        const addBinding = (name: string, at: number, self: boolean, rhsAt: number, declaration = false, isVar = false, fixedScope?: Block, op = "=", hasInit = true): void => {
+        const addBinding = (
+          name: string,
+          at: number,
+          self: boolean,
+          rhsAt: number,
+          declaration = false,
+          isVar = false,
+          fixedScope?: Block,
+          op = "=",
+          hasInit = true,
+          applyAt?: number,
+        ): void => {
           const key = (self ? "this." : "") + name;
           if (seenBinding(key, at)) return;
           const list = bindingsByName.get(key) ?? [];
@@ -2721,6 +2735,7 @@ export const SCENE_RULES: Rule[] = [
           const binding: BoxBinding = {
             name,
             at,
+            ...(applyAt !== undefined && applyAt > at ? { applyAt } : {}),
             start: scope.start,
             end: scope.end,
             box: isBox,
@@ -2764,14 +2779,34 @@ export const SCENE_RULES: Rule[] = [
           for (const site of paramSites.get(n) ?? []) ops.push({ at: site.at, run: () => addBinding(n, site.at, false, site.rhsAt, true) });
           for (const d of destructuredByName.get(n) ?? []) ops.push({ at: d.declAt, run: () => addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar) });
           for (const d of declsByName.get(n) ?? []) {
-            // an initializer-free `var box;` redeclaration performs no assignment; it must not clear Box3 provenance
-            if (d.isVar && d.hasInit === false) continue;
+            if (d.isVar && d.hasInit === false) {
+              // an initializer-free `var box;` redeclaration performs no assignment; it must not clear Box3
+              // provenance, but a fresh `var` binding still shadows an outer binding of the same name
+              ops.push({
+                at: d.at,
+                run: () => {
+                  const vs = varScopeI(d.at);
+                  const existing = bindingsByName.get(n) ?? [];
+                  if (existing.some((b) => b.start === vs.start && b.end === vs.end)) return;
+                  addBinding(n, d.at, false, d.rhsAt, true, true, undefined, "=", false);
+                },
+              });
+              continue;
+            }
             ops.push({ at: d.at, run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true) });
           }
           for (const c of catchByName.get(n) ?? []) ops.push({ at: c.at, run: () => addBinding(n, c.at, false, c.at + n.length, true, false, c.scope) });
-          for (const a of assignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op) });
+          for (const a of assignsByName.get(n) ?? [])
+            ops.push({
+              at: a.at,
+              run: () => addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op, true, assignmentEnd(a.rhsAt)),
+            });
           for (const a of destructuredAssignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.at + n.length) });
-          for (const a of thisAssignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, true, a.rhsAt, false, false, undefined, a.op) });
+          for (const a of thisAssignsByName.get(n) ?? [])
+            ops.push({
+              at: a.at,
+              run: () => addBinding(n, a.at, true, a.rhsAt, false, false, undefined, a.op, true, assignmentEnd(a.rhsAt)),
+            });
           for (const d of shadowSitesByName.get(n) ?? []) ops.push({ at: d.at, run: () => addShadow(n, d.at, d.hoisted, d.scope) });
           ops.sort((x, y) => x.at - y.at);
           for (const op of ops) op.run();
@@ -2902,7 +2937,8 @@ export const SCENE_RULES: Rule[] = [
             g.entries.push(b);
           }
           const groups = [...groupMap.values()];
-          for (const g of groups) g.entries.sort((x, y) => x.at - y.at);
+          const when = (b: BoxBinding): number => b.applyAt ?? b.at;
+          for (const g of groups) g.entries.sort((x, y) => when(x) - when(y));
           const index =
             groups.length > 1
               ? buildIntervalIndex(groups.map((g) => ({ start: g.start, end: g.end, value: g })))
@@ -2933,7 +2969,7 @@ export const SCENE_RULES: Rule[] = [
               let k = -1;
               while (lo <= hi) {
                 const mid = (lo + hi) >> 1;
-                if ((g.entries[mid] as BoxBinding).at <= limitAt) {
+                if (when(g.entries[mid] as BoxBinding) <= limitAt) {
                   k = mid;
                   lo = mid + 1;
                 } else hi = mid - 1;
@@ -2951,7 +2987,7 @@ export const SCENE_RULES: Rule[] = [
                 // fields initialize before the constructor body, and a method-local write runs after both regardless of textual order
                 const candRank = rank(cand);
                 const bestRank = rank(best);
-                if (candRank !== bestRank ? candRank > bestRank : cand.at > best.at) best = cand;
+                if (candRank !== bestRank ? candRank > bestRank : when(cand) > when(best)) best = cand;
               }
             }
             return best;

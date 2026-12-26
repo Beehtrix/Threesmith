@@ -1140,6 +1140,36 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings.map((f) => f.line)).toEqual([4]);
   });
 
+  it("masks JSX text inside template interpolation expressions", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = `${<p>mesh.getWorldPosition()</p>}`;\n";
+    expect(reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    const live = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\nconst ui = `${<p>{mesh.getWorldPosition()}</p>}`;\n";
+    const findings = reviewFiles({ "App.jsx": live }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([3]);
+  });
+
+  it("does not read JSX prop names as lexical assignments", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const box = new THREE.Box3();\n" +
+      "const ui = <Panel box={box} />;\n" +
+      "box.getSize();\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("shadows an outer Box3 with a fresh initializer-free var binding", () => {
+    expect(hits("const box = new THREE.Box3();\nfunction read() { var box; return box?.getSize(); }\nread();\n")).toEqual([]);
+  });
+
+  it("keeps the earlier Box3 binding for reads inside an assignment right-hand side", () => {
+    expect(hits("let box = new THREE.Box3();\nbox = box.getSize();\n").map((f) => f.line)).toEqual([4]);
+    expect(hits("let box = new THREE.Box3();\nbox = box.getSize();\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
