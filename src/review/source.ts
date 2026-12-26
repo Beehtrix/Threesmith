@@ -42,38 +42,28 @@ export interface RegexScan {
 /** A fresh RegexScan: make one per pass over a text, and pass it to every regexEnd call of that pass. */
 export const regexScan = (): RegexScan => ({ from: -1, to: -1 });
 
-/** The offset of the `(` or `{` that matches the closer at `close`, or -1. */
-function openerOf(src: string, close: number): number {
-  const open = src[close] === ")" ? "(" : "{";
-  let depth = 0;
-  for (let i = close; i >= 0; i--) {
-    if (src[i] === src[close]) depth++;
-    else if (src[i] === open) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
+/**
+ * What one lexical pass learned about a text: matching delimiters (outside strings, templates, comments and regex
+ * literals), which `)` ends a control condition, and which `}` ends a statement block. Built once per text and cached,
+ * so a walk over thousands of `)` does not rescan the prefix every time and punctuation in a string is never syntax.
+ */
+interface DelimiterIndex {
+  match: Int32Array;
+  control: Uint8Array;
+  block: Uint8Array;
 }
 
-/** True when the `)` at `close` ends the condition of `if`, `while`, `for` or `with`, so the next `/` starts a regex. */
-function closesControlParen(src: string, close: number): boolean {
-  const open = openerOf(src, close);
-  if (open < 0) return false;
-  return /\b(?:if|while|for(?:\s+await)?|with)\s*$/.test(src.slice(Math.max(0, open - 20), open));
-}
+const delimiterCache: { text: string; index: DelimiterIndex }[] = [];
 
-/** True when the `}` at `close` ends a statement block (not an object literal or expression), so the next `/` starts a regex. */
-function closesBlockBrace(src: string, close: number): boolean {
-  const open = openerOf(src, close);
-  if (open < 0) return false;
+/** True when the `{` at `open` starts a statement block (not an object literal or expression body). */
+function braceOpensBlock(src: string, open: number, match: Int32Array): boolean {
   let k = open - 1;
   while (k >= 0 && /\s/.test(src[k] as string)) k--;
   if (k < 0) return true;
   const prev = src[k] as string;
   if (prev === ";" || prev === "{" || prev === "}") return true;
   if (prev === ")") {
-    const paren = openerOf(src, k);
+    const paren = match[k] as number;
     if (paren < 0) return false;
     const before = src.slice(Math.max(0, paren - 30), paren);
     if (/\b(?:if|while|for(?:\s+await)?|with|switch|catch)\s*$/.test(before)) return true;
@@ -111,6 +101,116 @@ function closesBlockBrace(src: string, close: number): boolean {
   if (word && /^(?:else|try|finally|do|class|extends|interface|enum|namespace)$/.test(word)) return true;
   const before = src.slice(Math.max(0, k - 120), k + 1);
   return /\bclass\b[^{};]*$/.test(before) || /\bstatic\s*$/.test(before);
+}
+
+/** End (exclusive) of the regex literal that starts at `i`, or `i + 1` when it ends before any closer. */
+function skipRegex(src: string, i: number): number {
+  let inClass = false;
+  let j = i + 1;
+  for (; j < src.length; j++) {
+    const c = src[j];
+    if (c === "\n") return j;
+    if (c === "\\") j++;
+    else if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) {
+      j++;
+      while (j < src.length && /[a-z]/.test(src[j] as string)) j++;
+      return j;
+    }
+  }
+  return j;
+}
+
+function delimiterIndex(src: string): DelimiterIndex {
+  for (const c of delimiterCache) if (c.text === src) return c.index;
+  const n = src.length;
+  const match = new Int32Array(n).fill(-1);
+  const control = new Uint8Array(n);
+  const block = new Uint8Array(n);
+  const stack: { open: number; ch: string; control: boolean; block: boolean }[] = [];
+  let i = 0;
+  while (i < n) {
+    const c = src[i] as string;
+    if (c === "/") {
+      const d = src[i + 1];
+      if (d === "/") {
+        while (i < n && src[i] !== "\n") i++;
+        continue;
+      }
+      if (d === "*") {
+        const e = src.indexOf("*/", i + 2);
+        i = e === -1 ? n : e + 2;
+        continue;
+      }
+      if (d === undefined || d === ">" || d === "\n") {
+        i++;
+        continue;
+      }
+      let k = i - 1;
+      while (k >= 0 && (src[k] === " " || src[k] === "\t")) k--;
+      const prev = k < 0 ? "\n" : (src[k] as string);
+      let regex: boolean;
+      if (prev === ")") regex = control[k] === 1;
+      else if (prev === "}") regex = block[k] === 1;
+      else if (REGEX_AFTER.has(prev)) regex = !(prev === ">" && src[k - 1] !== "=");
+      else regex = /[a-z]/.test(prev) && REGEX_AFTER_WORD.test(src.slice(Math.max(0, k - 10), k + 1));
+      i = regex ? skipRegex(src, i) : i + 1;
+      continue;
+    }
+    if (c === "`") {
+      i = templateEnd(src, i);
+      continue;
+    }
+    if (c === "\"" || c === "'") {
+      i++;
+      while (i < n) {
+        const e = src[i];
+        if (e === c || e === "\n") break;
+        i += e === "\\" ? 2 : 1;
+      }
+      if (i < n && src[i] === c) i++;
+      continue;
+    }
+    if (c === "(" || c === "{" || c === "[") {
+      const isControl = c === "(" && /\b(?:if|while|for(?:\s+await)?|with)\s*$/.test(src.slice(Math.max(0, i - 20), i));
+      const isBlock = c === "{" && braceOpensBlock(src, i, match);
+      stack.push({ open: i, ch: c, control: isControl, block: isBlock });
+    } else if (c === ")" || c === "}" || c === "]") {
+      const open = c === ")" ? "(" : c === "}" ? "{" : "[";
+      // tolerant: pop to the nearest matching opener, so an unbalanced brace cannot corrupt later pairs
+      let s = stack.length - 1;
+      while (s >= 0 && (stack[s] as { ch: string }).ch !== open) s--;
+      if (s >= 0) {
+        const top = stack[s] as { open: number; ch: string; control: boolean; block: boolean };
+        stack.length = s;
+        match[top.open] = i;
+        match[i] = top.open;
+        if (top.control) control[i] = 1;
+        if (top.block) block[i] = 1;
+      }
+    }
+    i++;
+  }
+  const index: DelimiterIndex = { match, control, block };
+  delimiterCache.unshift({ text: src, index });
+  if (delimiterCache.length > 4) delimiterCache.pop();
+  return index;
+}
+
+/** The offset of the `(` or `{` that matches the closer at `close`, or -1. */
+function openerOf(src: string, close: number): number {
+  return delimiterIndex(src).match[close] as number;
+}
+
+/** True when the `)` at `close` ends the condition of `if`, `while`, `for` or `with`, so the next `/` starts a regex. */
+function closesControlParen(src: string, close: number): boolean {
+  return delimiterIndex(src).control[close] === 1;
+}
+
+/** True when the `}` at `close` ends a statement block (not an object literal or expression), so the next `/` starts a regex. */
+function closesBlockBrace(src: string, close: number): boolean {
+  return delimiterIndex(src).block[close] === 1;
 }
 
 /**

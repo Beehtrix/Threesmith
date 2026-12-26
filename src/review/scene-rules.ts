@@ -586,6 +586,125 @@ interface IntervalIndex<V> {
   chain(at: number, inclusive?: boolean): V[];
 }
 
+/** The declared identifiers of a JS binding pattern (`{ box: item, rest }`, `[a, b = 1]`, `(x, y)`), with offsets. */
+function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
+  const out: { name: string; at: number }[] = [];
+  const n = pattern.length;
+  let i = 0;
+  const ws = (): void => {
+    while (i < n && /\s/.test(pattern[i] as string)) i++;
+  };
+  const ident = (): { name: string; at: number } | undefined => {
+    const m = /^[A-Za-z_$][\w$]*/.exec(pattern.slice(i));
+    if (!m) return undefined;
+    const id = { name: m[0], at: i };
+    i += m[0].length;
+    return id;
+  };
+  const skipString = (): void => {
+    const q = pattern[i];
+    i++;
+    while (i < n && pattern[i] !== q) i += pattern[i] === "\\" ? 2 : 1;
+    if (i < n) i++;
+  };
+  // skip a default value or computed key up to a stop character at the current nesting depth
+  const skipExpr = (): void => {
+    let depth = 0;
+    while (i < n) {
+      const c = pattern[i] as string;
+      if (c === "'" || c === '"' || c === "`") {
+        skipString();
+        continue;
+      }
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) return;
+        depth--;
+      } else if (depth === 0 && (c === "," || c === ";")) return;
+      i++;
+    }
+  };
+  const patternAt = (): void => {
+    ws();
+    const c = pattern[i];
+    if (c === "{") {
+      i++;
+      ws();
+      while (i < n && pattern[i] !== "}") {
+        ws();
+        if (pattern.startsWith("...", i)) {
+          i += 3;
+          ws();
+          const id = ident();
+          if (id) out.push(id);
+        } else {
+          let key: { name: string; at: number } | undefined;
+          if (pattern[i] === "[") {
+            i++;
+            skipExpr();
+            if (pattern[i] === "]") i++;
+          } else if (pattern[i] === "'" || pattern[i] === '"' || pattern[i] === "`") skipString();
+          else if (/[0-9]/.test(pattern[i] ?? "")) {
+            while (i < n && /[\w.]/.test(pattern[i] as string)) i++;
+          } else key = ident();
+          ws();
+          if (pattern[i] === ":") {
+            i++;
+            patternAt();
+          } else if (key) out.push(key);
+          ws();
+          if (pattern[i] === "=") {
+            i++;
+            skipExpr();
+          }
+        }
+        ws();
+        if (pattern[i] === ",") i++;
+        ws();
+      }
+      if (pattern[i] === "}") i++;
+    } else if (c === "[" || c === "(") {
+      const close = c === "[" ? "]" : ")";
+      i++;
+      ws();
+      while (i < n && pattern[i] !== close) {
+        patternAt();
+        ws();
+        if (pattern[i] === "=") {
+          i++;
+          skipExpr();
+        }
+        ws();
+        if (pattern[i] === ",") i++;
+        ws();
+      }
+      if (pattern[i] === close) i++;
+    } else if (pattern.startsWith("...", i)) {
+      i += 3;
+      patternAt();
+    } else {
+      const id = ident();
+      if (id) out.push(id);
+      ws();
+      if (pattern[i] === "=") {
+        i++;
+        skipExpr();
+      }
+    }
+  };
+  ws();
+  patternAt();
+  ws();
+  // a top-level comma-separated list: Vue `v-for="(item, index) in items"`, Svelte `{#each items as item, i}`
+  while (i < n && pattern[i] === ",") {
+    i++;
+    ws();
+    patternAt();
+    ws();
+  }
+  return out;
+}
+
 /** Index non-crossing intervals once, so a scope query costs O(log n) instead of a scan over every block. */
 function buildIntervalIndex<V>(items: Interval<V>[]): IntervalIndex<V> {
   const arr = items.slice().sort((a, b) => a.start - b.start || b.end - a.end);
@@ -2604,8 +2723,9 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: c.at, scope: c.scope });
           catchByName.set(c.name, list);
         }
-        const fnBodyBlocks = blocks.filter((b) => isFunctionScopeBlock(code, b.start));
-        const classBodyBlocks = blocks.filter((b) => isClassBlock(code, b.start));
+        // sorted by start offset: blocks come inner-first, and firstBlockAfter needs ascending order
+        const fnBodyBlocks = blocks.filter((b) => isFunctionScopeBlock(code, b.start)).sort((a, b) => a.start - b.start);
+        const classBodyBlocks = blocks.filter((b) => isClassBlock(code, b.start)).sort((a, b) => a.start - b.start);
         const firstBlockAfter = (list: Block[], pos: number): Block | undefined => {
           let lo = 0;
           let hi = list.length - 1;
@@ -2910,9 +3030,8 @@ export const SCENE_RULES: Rule[] = [
         // but only inside the element or each block they belong to
         const templateAliases: { name: string; at: number; start: number; end: number }[] = [];
         const addAliasNames = (pattern: string, base: number, start: number, end: number): void => {
-          for (const id of pattern.matchAll(/[A-Za-z_$][\w$]*/g)) {
-            const name = id[0];
-            if (boxNames.has(name)) templateAliases.push({ name, at: base + (id.index ?? 0), start, end });
+          for (const id of bindingIdentifiers(pattern)) {
+            if (boxNames.has(id.name)) templateAliases.push({ name: id.name, at: base + id.at, start, end });
           }
         };
         const vueElementRange = (at: number): { start: number; end: number } => {
@@ -3030,9 +3149,19 @@ export const SCENE_RULES: Rule[] = [
           fn?: Block;
           entries: BoxBinding[];
         };
+        const classRangeKeys = new Set(
+          blocks.filter((b) => isClassBlock(code, b.start)).map((b) => `${b.start}|${b.end}`),
+        );
         const boxResolvers = new Map<
           string,
-          (at: number, initializerRead: boolean, constructorRead: boolean, callFn: Block | undefined) => BoxBinding | undefined
+          (
+            at: number,
+            initializerRead: boolean,
+            constructorRead: boolean,
+            callFn: Block | undefined,
+            self: boolean,
+            ownerClass: Block | undefined,
+          ) => BoxBinding | undefined
         >();
         // Group writes by scope, function and phase once, with their offsets sorted, so a read finds its binding
         // with a binary search inside each containing group instead of scanning the whole write history.
@@ -3057,10 +3186,23 @@ export const SCENE_RULES: Rule[] = [
               ? buildIntervalIndex(groups.map((g) => ({ start: g.start, end: g.end, value: g })))
               : undefined;
           const rank = (x: BoxBinding): number => (x.init === "constructor" ? 2 : x.init === "field" ? 1 : 3);
-          return (at: number, initializerRead: boolean, constructorRead: boolean, callFn: Block | undefined): BoxBinding | undefined => {
+          return (
+            at: number,
+            initializerRead: boolean,
+            constructorRead: boolean,
+            callFn: Block | undefined,
+            self: boolean,
+            ownerClass: Block | undefined,
+          ): BoxBinding | undefined => {
             const containing = index ? index.chain(at, true) : groups.filter((g) => g.start <= at && at <= g.end);
             let best: BoxBinding | undefined;
             for (const g of containing) {
+              // `this.` belongs to one class instance only: a nested class must not borrow the enclosing class's fields
+              if (self) {
+                if (ownerClass) {
+                  if (g.start !== ownerClass.start || g.end !== ownerClass.end) continue;
+                } else if (classRangeKeys.has(`${g.start}|${g.end}`)) continue;
+              }
               // a write inside a function or method body only applies where that function runs; it must not
               // override an enclosing-scope call merely because its source offset is earlier
               if (!g.field && g.fn && (at < g.fn.start || at > g.fn.end)) continue;
@@ -3115,7 +3257,14 @@ export const SCENE_RULES: Rule[] = [
             resolve = resolverFor(list);
             boxResolvers.set(key, resolve);
           }
-          return resolve(at, inInstanceInitializerI(at), inActiveConstructor(at), functionScopeAt(at));
+          return resolve(
+            at,
+            inInstanceInitializerI(at),
+            inActiveConstructor(at),
+            functionScopeAt(at),
+            self,
+            self ? classAt(at) : undefined,
+          );
         };
         // Object3D methods: these names are specific to three
         for (const m of code.matchAll(new RegExp(String.raw`\.\s*(getWorldPosition|getWorldQuaternion|getWorldScale|getWorldDirection)${noArgs}`, "g"))) {

@@ -1258,6 +1258,61 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings.map((f) => f.line)).toEqual([3]);
   });
 
+  it("indexes delimiter matches without reading literal punctuation as syntax", () => {
+    let body = "";
+    for (let i = 0; i < 16000; i++) body += 'count(")") / 2;\n';
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+    const source =
+      "import * as THREE from 'three';\n" +
+      'const n = count("if(") / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n';
+    expect(reviewFiles({ "a.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
+  it("scopes a named expression to its own body when nested classes come first", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const box = new THREE.Box3();\n" +
+      "const B = class box { static C = class {}; static getSize() { return 1; } static read() { return box.getSize(); } };\n" +
+      "B.read();\n";
+    expect(reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("keeps this-field provenance inside its own class", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "class Outer { box = new THREE.Box3(); read() { return new class { read() { return this.box?.getSize(); } }().read(); } }\n" +
+      "new Outer().read();\n";
+    expect(reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("extracts only declared names from Vue and Svelte alias patterns", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <Child v-slot="{ box: item }">{{ box.getSize() }}</Child>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+    const vueFor =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <p v-for="{ box: item } in rows">{{ box.getSize() }}</p>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vueFor }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+    const svelte =
+      "<script>\n" + script + "</script>\n" +
+      "{#each rows as { box: item }}\n" +
+      "  <p>{box.getSize()}</p>\n" +
+      "{/each}\n";
+    expect(reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+    const svelteAlias =
+      "<script>\n" + script + "</script>\n" +
+      "{#each rows as box}\n" +
+      "  <p>{box.getSize()}</p>\n" +
+      "{/each}\n";
+    expect(reviewFiles({ "App.svelte": svelteAlias }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
