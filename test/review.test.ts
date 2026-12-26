@@ -1745,6 +1745,38 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
   });
 
+  it("uses the async modifier token width when classifying function expressions", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const n = async function f() {} / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
+  it("scopes a named function expression over its parameter defaults", () => {
+    expect(hits("const box = new THREE.Box3();\nconst read = function box(v = box.getSize?.()) { return v; };\nread();\n")).toEqual([]);
+    expect(
+      hits("const box = new THREE.Box3();\nconst read = function other(v = box.getSize?.()) { return v; };\nread();\n").map(
+        (f) => f.line,
+      ),
+    ).toEqual([4]);
+  });
+
+  it("defers destructuring assignment writes until the right-hand side finishes", () => {
+    expect(hits("let box = new THREE.Box3();\n({ box } = { box: box.getSize() });\n").map((f) => f.line)).toEqual([4]);
+    expect(hits("let box = new THREE.Box3();\n[box] = [box.getSize()];\n").map((f) => f.line)).toEqual([4]);
+  });
+
+  it("indexes Svelte each-block ends before registering aliases", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst items = [];\n";
+    const depth = 8000;
+    const svelte =
+      "<script>\n" + script + "</script>\n" + "{#each items as box}".repeat(depth) + "{/each}".repeat(depth) + "\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

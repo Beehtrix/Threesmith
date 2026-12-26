@@ -2987,7 +2987,7 @@ export const SCENE_RULES: Rule[] = [
         const destructuredRanges = destructuredDeclSites
           .map((d) => ({ start: d.patternStart, end: d.patternEnd }))
           .sort((a, b) => a.start - b.start);
-        const destructuredAssigns: { name: string; at: number }[] = [];
+        const destructuredAssigns: { name: string; at: number; rhsAt: number }[] = [];
         const destructuredMemberAssigns: { name: string; at: number }[] = [];
         let declRange = 0;
         for (let i = 0; i < code.length; i++) {
@@ -3012,7 +3012,7 @@ export const SCENE_RULES: Rule[] = [
           });
           for (const at of found.keys()) {
             const name = /^[\w$]+/.exec(code.slice(at))?.[0];
-            if (name) destructuredAssigns.push({ name, at });
+            if (name) destructuredAssigns.push({ name, at, rhsAt: j + 1 });
           }
         }
         const catchBindings: { name: string; at: number; scope: Block }[] = [];
@@ -3237,11 +3237,11 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: nameAt, rhsAt: nameAt + name.length, op: "=" });
           assignsByName.set(name, list);
         }
-        const destructuredAssignsByName = new Map<string, { at: number }[]>();
+        const destructuredAssignsByName = new Map<string, { at: number; rhsAt: number }[]>();
         for (const a of destructuredAssigns) {
           if (!boxNames.has(a.name)) continue;
           const list = destructuredAssignsByName.get(a.name) ?? [];
-          list.push({ at: a.at });
+          list.push({ at: a.at, rhsAt: a.rhsAt });
           destructuredAssignsByName.set(a.name, list);
         }
         const catchByName = new Map<string, { at: number; scope: Block }[]>();
@@ -3282,12 +3282,12 @@ export const SCENE_RULES: Rule[] = [
             addShadowSite(name, idx, true);
             continue;
           }
-          // a named function expression binds its name inside its own body only
+          // a named function expression binds its name over its parameter list and body only
           const open = idx + m[0].length - 1;
           const close = closeOf(code, open);
           if (close < 0 || !boxNames.has(name)) continue;
-          const scope = firstBlockAfter(fnBodyBlocks, close);
-          if (scope) addShadowSite(name, idx, true, scope);
+          const body = firstBlockAfter(fnBodyBlocks, close);
+          if (body) addShadowSite(name, idx, true, { start: open, end: body.end });
         }
         for (const m of code.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)(?=\s*(?:\{|extends\b))/g)) {
           const idx = m.index ?? 0;
@@ -3641,7 +3641,11 @@ export const SCENE_RULES: Rule[] = [
               at: a.at,
               run: () => addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op, true, assignmentEnd(a.rhsAt)),
             });
-          for (const a of destructuredAssignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.at + n.length) });
+          for (const a of destructuredAssignsByName.get(n) ?? [])
+            ops.push({
+              at: a.at,
+              run: () => addBinding(n, a.at, false, a.at + n.length, false, false, undefined, "=", true, assignmentEnd(a.rhsAt)),
+            });
           for (const a of thisAssignsByName.get(n) ?? [])
             ops.push({
               at: a.at,
@@ -3689,22 +3693,29 @@ export const SCENE_RULES: Rule[] = [
           }
           return { start: tag.start, end: vueElementEnds.get(tag.start) ?? code.length };
         };
-        const svelteEachEnd = (from: number): number => {
+        // matching Svelte block and branch endpoints, indexed once per file so every alias lookup is O(1)
+        let svelteBlockEnds: Map<number, number> | undefined;
+        const svelteEachEnd = (markerStart: number): number => {
           // the each-item alias is in scope only in the repeated branch, so the scope ends at a top-level
           // `{:else}` (and before the closing `{/each}`)
-          let nested = 0;
-          const marker = /\{[#/:][^}]*\}/g;
-          marker.lastIndex = from;
-          let m: RegExpExecArray | null;
-          while ((m = marker.exec(f.text))) {
-            const tag = m[0];
-            if (tag.startsWith("{#")) nested++;
-            else if (tag.startsWith("{/")) {
-              if (nested === 0) return m.index + tag.length;
-              nested--;
-            } else if (tag.startsWith("{:") && nested === 0) return m.index;
+          if (!svelteBlockEnds) {
+            svelteBlockEnds = new Map();
+            const open: number[] = [];
+            const marker = /\{[#/:][^}]*\}/g;
+            let m: RegExpExecArray | null;
+            while ((m = marker.exec(f.text))) {
+              const tag = m[0];
+              if (tag.startsWith("{#")) open.push(m.index);
+              else if (tag.startsWith("{/")) {
+                const start = open.pop();
+                if (start !== undefined && !svelteBlockEnds.has(start)) svelteBlockEnds.set(start, m.index + tag.length);
+              } else if (tag.startsWith("{:") && open.length) {
+                const start = open[open.length - 1] as number;
+                if (!svelteBlockEnds.has(start)) svelteBlockEnds.set(start, m.index);
+              }
+            }
           }
-          return code.length;
+          return svelteBlockEnds.get(markerStart) ?? code.length;
         };
         if (/\.vue$/i.test(f.path)) {
           for (const m of f.text.matchAll(/\bv-for\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
@@ -3758,7 +3769,7 @@ export const SCENE_RULES: Rule[] = [
             const base = (m.index ?? 0) + m[0].length - alias.length - 1;
             // the collection expression before `as` runs before the alias exists; the alias covers
             // the key expression and the repeated block that follow it
-            addAliasNames(alias, base, base, svelteEachEnd((m.index ?? 0) + m[0].length));
+            addAliasNames(alias, base, base, svelteEachEnd(m.index ?? 0));
           }
         }
         const seenAliases = new Set<string>();

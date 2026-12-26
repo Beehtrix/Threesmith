@@ -108,8 +108,9 @@ function braceOpensBlock(src: string, open: number, match: Int32Array): boolean 
       for (;;) {
         while (at >= 0 && /\s/.test(src[at] as string)) at--;
         if (at < 0) break;
-        if (src.slice(Math.max(0, at - 5), at + 1) === "async") {
-          at -= 6;
+        const asyncAt = at - 4;
+        if (asyncAt >= 0 && src.slice(asyncAt, at + 1) === "async" && !/[\w$]/.test(src[asyncAt - 1] ?? "")) {
+          at = asyncAt - 1;
           continue;
         }
         const beforeFn = src[at] as string;
