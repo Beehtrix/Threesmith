@@ -1619,6 +1619,43 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
   });
 
+  it("follows Box3 chains after closing grouping parentheses", () => {
+    expect(hits("const box = (new THREE.Box3()).makeEmpty();\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
+  });
+
+  it("preserves a parameter value across an initializer-free var redeclaration", () => {
+    expect(hits("function read(box = new THREE.Box3()) { var box; return box.getSize(); }\nread();\n").map((f) => f.line)).toEqual([3]);
+  });
+
+  it("treats this in a nested function parameter default as function-owned", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "class B { box = new THREE.Box3(); read() { function f(v = this.box.getSize()) { return v; } return f.call({ box: { getSize: () => 1 } }); } }\n" +
+      "new B().read();\n";
+    expect(reviewFiles({ "main.ts": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("keeps the v-for source expression outside the alias scope", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <p v-for="box in [box.getSize()]">{{ box.getSize() }}</p>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+  });
+
+  it("caches Vue element ends for many nested slot aliases", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '<C #default="{box}">'.repeat(8000) + "{ ok }" + "</C>".repeat(8000) +
+      "\n</template>\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(5000);
+  });
+
   it("treats method and constructor parameter defaults as deferred reads", () => {
     const method =
       "import * as THREE from 'three';\n" +

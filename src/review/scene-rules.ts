@@ -1990,6 +1990,19 @@ function isBox3Initializer(code: string, rhsAt: number): boolean {
       i = j + 1;
       continue;
     }
+    if (c === "!" && code[j + 1] !== "=") {
+      i = j + 1;
+      continue;
+    }
+    if (c === "." || (c === "?" && code[j + 1] === ".")) {
+      const next = /^(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*\(/.exec(code.slice(j));
+      if (!next) return false;
+      if (!BOX_RETURNING.has(next[1] as string)) return false;
+      const close2 = closeOf(code, j + next[0].length - 1);
+      if (close2 < 0) return false;
+      i = close2 + 1;
+      continue;
+    }
     const cast = code.startsWith("satisfies", j) ? "satisfies" : code.startsWith("as", j) ? "as" : "";
     if (cast && !/[\w$]/.test(code[j + cast.length] ?? "")) {
       let k = j + cast.length;
@@ -2900,7 +2913,7 @@ export const SCENE_RULES: Rule[] = [
         const paramAt = (at: number): Block | undefined => params.ordinary.get(at) ?? paramIdx.at(at);
         // parameter defaults run in the function's context when it is called, not at declaration time
         const paramBodyAt = (at: number): Block | undefined => paramBodyIdx.at(at);
-        const functionScopeAt = (at: number): Block | undefined => fnIdx.at(at, true) ?? paramBodyAt(at);
+        const functionScopeAt = (at: number): Block | undefined => paramBodyAt(at) ?? fnIdx.at(at, true);
         const fnContains = (fn: Block, at: number): boolean => {
           if (at >= fn.start && at <= fn.end) return true;
           const pb = paramBodyAt(at);
@@ -2959,7 +2972,10 @@ export const SCENE_RULES: Rule[] = [
           return k >= 0 && (segs[k] as { isStatic: boolean }).isStatic;
         };
         const thisIsInstanceI = (at: number): boolean => {
-          const chain = blockIdx.chain(at);
+          // A parameter default runs inside its own function: a nested ordinary function rebinds `this`
+          // before its parameter list, so inspect that function body, not only the enclosing method body.
+          const pb = paramBodyAt(at);
+          const chain = pb && isFunctionBody(code, pb.start) ? blockIdx.chain(pb.start, true) : blockIdx.chain(at);
           for (let i = 0; i < chain.length; i++) {
             const b = chain[i] as Block;
             if (!isFunctionBody(code, b.start)) continue;
@@ -3444,8 +3460,14 @@ export const SCENE_RULES: Rule[] = [
           for (const d of declsByName.get(n) ?? []) {
             if (d.isVar) {
               // a `var` binding is hoisted to the start of its owning function or script scope: it shadows an
-              // outer binding of the same name from there on, separately from any initializer at the declaration
-              ops.push({ at: d.at, run: () => { const vs = varScopeI(d.at); addShadow(n, vs.start, true, vs); } });
+              // outer binding of the same name from there on, separately from any initializer at the declaration.
+              // A `var` that redeclares a parameter does not reset the parameter value, so keep that binding.
+              const vs = varScopeI(d.at);
+              const hasParam = (paramSites.get(n) ?? []).some((site) => {
+                const pb = paramBodyAt(site.at);
+                return pb !== undefined && pb.start === vs.start && pb.end === vs.end;
+              });
+              if (!hasParam) ops.push({ at: d.at, run: () => addShadow(n, vs.start, true, vs) });
               if (d.hasInit === false) continue;
             }
             ops.push({ at: d.at, run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true) });
@@ -3474,26 +3496,35 @@ export const SCENE_RULES: Rule[] = [
             if (boxNames.has(id.name)) templateAliases.push({ name: id.name, at: base + id.at, start, end });
           }
         };
+        let vueElementEnds: Map<number, number> | undefined;
         const vueElementRange = (at: number): { start: number; end: number } => {
           const tag = tagContaining(f.text, at);
           if (!tag) return { start: 0, end: code.length };
           if (tag.kind !== "open" || tag.name === "") return { start: tag.start, end: tag.end };
-          let depth = 1;
-          let pos = tag.end;
-          while (pos < f.text.length) {
-            const next = f.text.indexOf("<", pos);
-            if (next < 0) break;
-            const t = jsxTagAtStart(f.text, next);
-            if (t && t.name === tag.name) {
-              if (t.kind === "open") depth++;
-              else if (t.kind === "close") {
-                depth--;
-                if (depth === 0) return { start: tag.start, end: t.end };
+          if (!vueElementEnds) {
+            // Pair every opening tag with its matching closing tag in one pass, so nested component slots
+            // do not each rescan their descendants.
+            vueElementEnds = new Map();
+            const stacks = new Map<string, number[]>();
+            let pos = 0;
+            while (pos < f.text.length) {
+              const next = f.text.indexOf("<", pos);
+              if (next < 0) break;
+              const t = jsxTagAtStart(f.text, next);
+              if (t && t.name !== "") {
+                if (t.kind === "open") {
+                  const stack = stacks.get(t.name) ?? [];
+                  stack.push(t.start);
+                  stacks.set(t.name, stack);
+                } else if (t.kind === "close") {
+                  const start = stacks.get(t.name)?.pop();
+                  if (start !== undefined) vueElementEnds.set(start, t.end);
+                }
               }
+              pos = next + 1;
             }
-            pos = next + 1;
           }
-          return { start: tag.start, end: code.length };
+          return { start: tag.start, end: vueElementEnds.get(tag.start) ?? code.length };
         };
         const svelteEachEnd = (from: number): number => {
           // the each-item alias is in scope only in the repeated branch, so the scope ends at a top-level
@@ -3530,7 +3561,10 @@ export const SCENE_RULES: Rule[] = [
             const valStart = matchStart + m[0].length - val.length - 1;
             const alias = val.split(/\s+(?:in|of)\s+/)[0] ?? val;
             const range = vueElementRange(valStart);
-            addAliasNames(alias, valStart, range.start, range.end);
+            // the `in` source expression is evaluated before the alias exists, so start the scope after it
+            const hasSource = /\s+(?:in|of)\s+/.test(val);
+            const aliasStart = hasSource ? Math.max(range.start, valStart + val.length) : range.start;
+            addAliasNames(alias, valStart, aliasStart, range.end);
           }
           for (const m of f.text.matchAll(/(?:\bv-slot(?::[\w.-]+)?|(?<![\w-])#[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
             const val = m[1] ?? m[2] ?? "";
