@@ -219,6 +219,18 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
       }
       continue;
     }
+    if (braces > 0 && c === "/" && text[i + 1] === "*") {
+      // a JavaScript comment inside `{...}` is not a regex start, even though its closing `/` looks like one
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (braces > 0 && c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
     if (braces > 0 && c === "/") {
       // a regular expression inside `{...}` may hold `}` or `>`; skip the whole literal
       const end = regexEnd(text, i, scan);
@@ -263,6 +275,18 @@ function jsxTagAtStart(text: string, start: number, scan?: RegexScan): JsxTag | 
   if (self) inner = inner.slice(0, -1).trimEnd();
   const name = /^[A-Za-z_$][\w$.:-]*/.exec(inner)?.[0] ?? "";
   return { start, end, kind: closing ? "close" : self ? "self" : "open", name };
+}
+
+/** The tag whose range contains `at`, if any: searches past `<` characters inside attribute values. */
+function tagContaining(text: string, at: number, scan?: RegexScan): JsxTag | undefined {
+  let lt = text.lastIndexOf("<", at);
+  while (lt >= 0) {
+    const tag = jsxTagAtStart(text, lt, scan);
+    if (tag && tag.start <= at && at < tag.end) return tag;
+    if (lt === 0) break;
+    lt = text.lastIndexOf("<", lt - 1);
+  }
+  return undefined;
 }
 
 /** True when `<...>` at `start` is a TypeScript type-argument or type-parameter list, not JSX. */
@@ -541,9 +565,7 @@ function maskComponent(text: string, vue: boolean): string {
   // true only for an offset inside an actual opening or self-closing tag, not rendered text that spells a directive
   const inOpeningTag = (at: number, end: number): boolean => {
     if (inComment[at] || inScript[at]) return false;
-    const lt = text.lastIndexOf("<", at);
-    if (lt < 0) return false;
-    const host = jsxTagAtStart(text, lt, scan);
+    const host = tagContaining(text, at, scan);
     return (
       !!host &&
       host.name !== "" &&
@@ -926,31 +948,8 @@ function buildIntervalIndex<V>(items: Interval<V>[]): IntervalIndex<V> {
   };
 }
 
-/** End offset (exclusive) of the statement that starts at `at`. */
-function statementEnd(code: string, blocks: Block[], at: number): number {
-  let i = at;
-  while (i < code.length && /\s/.test(code[i] as string)) i++;
-  if (i >= code.length) return i;
-  const control = /^(if|for|while|with)\b/.exec(code.slice(i, i + 10));
-  if (control) {
-    let j = i + control[0].length;
-    while (j < code.length && /\s/.test(code[j] as string)) j++;
-    if (code.startsWith("await", j) && !/[\w$]/.test(code[j + 5] ?? "")) {
-      j = skipSpace(code, j + 5);
-    }
-    if (code[j] === "(") {
-      const close = closeOf(code, j);
-      if (close < 0) return code.length;
-      let end = statementEnd(code, blocks, close + 1);
-      if (control[1] === "if") {
-        let k = end;
-        while (k < code.length && /\s/.test(code[k] as string)) k++;
-        if (code.startsWith("else", k) && !/[\w$]/.test(code[k + 4] ?? "")) end = statementEnd(code, blocks, k + 4);
-      }
-      return end;
-    }
-    return statementEnd(code, blocks, j);
-  }
+/** End offset of a statement that is not an unbraced control statement. */
+function simpleStatementEnd(code: string, blocks: Block[], i: number): number {
   if (code[i] === "{") {
     const block = blockAtStart(blocks, i);
     if (block) return block.end + 1;
@@ -968,6 +967,59 @@ function statementEnd(code: string, blocks: Block[], at: number): number {
     if (c === "\n" && !expressionContinuesLine(code, k)) return k;
   }
   return code.length;
+}
+
+/** End offset (exclusive) of the statement that starts at `at`. */
+function statementEnd(code: string, blocks: Block[], at: number): number {
+  // an explicit stack of pending `if` bodies: deeply nested unbraced `if (true) if (true) ...` stays iterative
+  const ifEnds: number[] = [];
+  let pos = at;
+  for (;;) {
+    let i = pos;
+    while (i < code.length && /\s/.test(code[i] as string)) i++;
+    let end: number;
+    if (i >= code.length) end = i;
+    else {
+      const control = /^(if|for|while|with)\b/.exec(code.slice(i, i + 10));
+      if (control) {
+        let j = i + control[0].length;
+        while (j < code.length && /\s/.test(code[j] as string)) j++;
+        if (code.startsWith("await", j) && !/[\w$]/.test(code[j + 5] ?? "")) {
+          j = skipSpace(code, j + 5);
+        }
+        if (code[j] === "(") {
+          const close = closeOf(code, j);
+          if (close < 0) end = code.length;
+          else {
+            if (control[1] === "if") ifEnds.push(close + 1);
+            pos = close + 1;
+            continue;
+          }
+        } else if (j > i) {
+          pos = j;
+          continue;
+        } else {
+          end = simpleStatementEnd(code, blocks, i);
+        }
+      } else {
+        end = simpleStatementEnd(code, blocks, i);
+      }
+    }
+    // an `if` body just ended here: an `else` branch extends the same statement
+    let continued = false;
+    while (ifEnds.length) {
+      ifEnds.pop();
+      let k = end;
+      while (k < code.length && /\s/.test(code[k] as string)) k++;
+      if (code.startsWith("else", k) && !/[\w$]/.test(code[k + 4] ?? "")) {
+        pos = k + 4;
+        continued = true;
+        break;
+      }
+    }
+    if (continued) continue;
+    return end;
+  }
 }
 
 /** The innermost block that contains `at`: where a `const`/`let` binding lives. */
@@ -3070,13 +3122,40 @@ export const SCENE_RULES: Rule[] = [
               const own = bindingsByName.get(key) ?? [];
               for (let i = own.length - 1; i >= 0; i--) {
                 const b = own[i] as BoxBinding;
-                if (b.at < at && b.start <= at && at <= b.end) {
+                if (
+                  b.at < at &&
+                  b.start <= at &&
+                  at <= b.end &&
+                  !(b.fn && (at < b.fn.start || at > b.fn.end))
+                ) {
                   keepsBox = b.box;
                   break;
                 }
               }
             } else {
-              keepsBox = activeBinding(name, at)?.box === true;
+              // same execution-context filter as the read resolver: a write inside a deferred function does not
+              // become the value that `??=`/`||=` keeps just because its source offset is earlier
+              const callFn = functionScopeAt(at);
+              let bestPrev: BoxBinding | undefined;
+              for (const b of bindingsByName.get(key) ?? []) {
+                if (b.field) continue;
+                if (!(b.start <= at && at <= b.end)) continue;
+                if (b.fn && (at < b.fn.start || at > b.fn.end)) continue;
+                const sameContext =
+                  b.fn === undefined
+                    ? callFn === undefined
+                    : callFn !== undefined && b.fn.start === callFn.start && b.fn.end === callFn.end;
+                if (sameContext && (b.applyAt ?? b.at) > at) continue;
+                if (!bestPrev) {
+                  bestPrev = b;
+                  continue;
+                }
+                const spanB = b.end - b.start;
+                const spanBest = bestPrev.end - bestPrev.start;
+                if (spanB < spanBest) bestPrev = b;
+                else if (spanB === spanBest && (b.applyAt ?? b.at) > (bestPrev.applyAt ?? bestPrev.at)) bestPrev = b;
+              }
+              keepsBox = bestPrev?.box === true;
             }
           }
           const isBox = (op === "=" && hasInit && isBox3Initializer(code, rhsAt)) || keepsBox;
@@ -3213,14 +3292,8 @@ export const SCENE_RULES: Rule[] = [
           }
         };
         const vueElementRange = (at: number): { start: number; end: number } => {
-          let open = f.text.lastIndexOf("<", at);
-          let tag = open >= 0 ? jsxTagAtStart(f.text, open) : undefined;
-          // stop at offset zero: lastIndexOf("<", -1) returns zero again and would loop forever
-          while (open > 0 && !(tag && tag.start < at && tag.end > at)) {
-            open = f.text.lastIndexOf("<", open - 1);
-            tag = open >= 0 ? jsxTagAtStart(f.text, open) : undefined;
-          }
-          if (!tag || !(tag.start < at && tag.end > at)) return { start: 0, end: code.length };
+          const tag = tagContaining(f.text, at);
+          if (!tag) return { start: 0, end: code.length };
           if (tag.kind !== "open" || tag.name === "") return { start: tag.start, end: tag.end };
           let depth = 1;
           let pos = tag.end;
@@ -3263,8 +3336,7 @@ export const SCENE_RULES: Rule[] = [
             if (!val) continue;
             const matchStart = m.index ?? 0;
             // only a real opening-tag attribute: skip template comments and text that spell `v-for=`
-            const lt = f.text.lastIndexOf("<", matchStart);
-            const host = lt >= 0 ? jsxTagAtStart(f.text, lt) : undefined;
+            const host = tagContaining(f.text, matchStart);
             if (
               !host ||
               host.name === "" ||
@@ -3282,8 +3354,7 @@ export const SCENE_RULES: Rule[] = [
             const val = m[1] ?? m[2] ?? "";
             if (!val) continue;
             const matchStart = m.index ?? 0;
-            const lt = f.text.lastIndexOf("<", matchStart);
-            const host = lt >= 0 ? jsxTagAtStart(f.text, lt) : undefined;
+            const host = tagContaining(f.text, matchStart);
             if (
               !host ||
               host.name === "" ||

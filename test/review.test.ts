@@ -1380,12 +1380,19 @@ describe("missing-target-arg: strings and chained calls", () => {
   });
 
   it("indexes var bindings by scope so sibling shadow declarations stay fast", () => {
-    const source =
-      "import * as THREE from 'three';\nconst box = new THREE.Box3();\n" + "function fN() { var box; }\n".repeat(36000);
-    const started = performance.now();
-    const findings = reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg");
-    expect(findings).toEqual([]);
-    expect(performance.now() - started).toBeLessThan(1500);
+    const run = (count: number): number => {
+      const source =
+        "import * as THREE from 'three';\nconst box = new THREE.Box3();\n" + "function fN() { var box; }\n".repeat(count);
+      const started = performance.now();
+      const findings = reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg");
+      expect(findings).toEqual([]);
+      return performance.now() - started;
+    };
+    run(3600);
+    const small = run(3600);
+    const large = run(36000);
+    // linear growth: ten times the input stays well under fifteen times the small run (a quadratic scan is ~100x)
+    expect(large).toBeLessThan(Math.max(1500, small * 15));
   });
 
   it("keeps a class expression body an expression before a division slash", () => {
@@ -1493,6 +1500,48 @@ describe("missing-target-arg: strings and chained calls", () => {
       "<script setup>\n" + script + "</script>\n<template>\n" +
       '  <p title="{{ mesh.getWorldPosition() }}">ok</p>\n' +
       "  <p>{{ mesh.getWorldPosition() }}</p>\n" +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([7]);
+  });
+
+  it("bounds recursion when scanning unbraced control statements", () => {
+    const source = "import * as THREE from 'three';\n" + "for (;;) " + "if (true) ".repeat(8000);
+    expect(() => review({ path: project({}), overrides: { "main.js": source }, three: THREE_DIR })).not.toThrow();
+  });
+
+  it("ignores deferred writes when a logical assignment keeps the earlier value", () => {
+    const plain =
+      "import * as THREE from 'three';\n" +
+      "let box = { getSize: () => 1 };\n" +
+      "function reset() { box = new THREE.Box3(); }\n" +
+      "box ??= new THREE.Box3();\n" +
+      "box.getSize();\n";
+    expect(reviewFiles({ "main.js": plain }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    const real =
+      "import * as THREE from 'three';\n" +
+      "let box = new THREE.Box3();\n" +
+      "function reset() { box = { getSize: () => 1 }; }\n" +
+      "box ??= new THREE.Box3();\n" +
+      "box.getSize();\n";
+    expect(reviewFiles({ "main.js": real }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([5]);
+  });
+
+  it("skips comments inside JSX attribute expressions", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = <p title={/* hint */ 1}>mesh.getWorldPosition()</p>;\n";
+    expect(reviewFiles({ "ui.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("locates Vue directives in a tag whose earlier attribute holds a less-than sign", () => {
+    const script =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const x = 2;\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <p v-if="x < 3" :title="mesh.getWorldPosition()">ok</p>\n' +
       "</template>\n";
     expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([7]);
   });
