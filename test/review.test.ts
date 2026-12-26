@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { formatMarkdown, formatText } from "../src/review/format.js";
-import { gradeOf, penaltyOf, score } from "../src/review/review.js";
+import { gradeOf, penaltyOf, review, score } from "../src/review/review.js";
 import { stripComments } from "../src/review/source.js";
-import { ids, reviewFiles } from "./helpers.js";
+import { ids, project, reviewFiles, THREE_DIR } from "./helpers.js";
 import { CASES } from "./rules.cases.js";
 import { RULES } from "../src/review/rules.js";
 
@@ -1451,6 +1451,50 @@ describe("missing-target-arg: strings and chained calls", () => {
       '  <p>Use v-if="mesh.getWorldPosition()"</p>\n' +
       "</template>\n";
     expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("bounds JavaScript parameter destructuring patterns", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "function read(" + "[".repeat(8000) + "box" + "]".repeat(8000) + ") {}\n";
+    const result = review({ path: project({}), overrides: { "main.js": source }, three: THREE_DIR });
+    expect(result.findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("deduplicates many template aliases without scanning binding history", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '<C #default="{box}">{ ok }</C>\n'.repeat(32000) +
+      "</template>\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("hoists an initializer-free var shadow over an earlier optional read", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const box = new THREE.Box3();\n" +
+      "function read() { return box?.getSize(); var box; }\n" +
+      "read();\n";
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("keeps an assignment right-hand side active across a line break", () => {
+    const source = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nbox =\nbox.getSize();\n";
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([4]);
+  });
+
+  it("keeps Vue template interpolations out of static attributes", () => {
+    const script = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <p title="{{ mesh.getWorldPosition() }}">ok</p>\n' +
+      "  <p>{{ mesh.getWorldPosition() }}</p>\n" +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([7]);
   });
 
 });

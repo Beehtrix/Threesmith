@@ -507,6 +507,7 @@ function maskComponent(text: string, vue: boolean): string {
     const to = Math.min(text.length, from + m[0].length);
     for (let i = from; i < to; i++) inComment[i] = 1;
   }
+  const scan = regexScan();
   // script bodies are JavaScript, not markup: a directive spelling inside one is text, not an attribute
   const scripts: { open: number; from: number; to: number }[] = [];
   const inScript = new Uint8Array(text.length);
@@ -519,11 +520,24 @@ function maskComponent(text: string, vue: boolean): string {
     for (let i = from; i < end; i++) inScript[i] = 1;
     if (to < 0) break;
   }
+  // markup tag ranges: Vue `{{ ... }}` interpolations are evaluated only in template text, not in static attributes
+  const inTag = new Uint8Array(text.length);
+  if (vue) {
+    let pos = 0;
+    while (pos < text.length) {
+      const lt = text.indexOf("<", pos);
+      if (lt < 0) break;
+      const tag = jsxTagAtStart(text, lt, scan);
+      if (tag) {
+        for (let i = tag.start; i < tag.end; i++) inTag[i] = 1;
+        pos = tag.end;
+      } else pos = lt + 1;
+    }
+  }
   // Vue bindings and directives (`:title="..."`, `v-if="..."`, `@click="..."`) hold executable JavaScript
   // in a quoted attribute value. Keep the value text (its quotes get blanked) so maskStrings does not
   // erase it as a JavaScript string.
   const keep = new Uint8Array(text.length);
-  const scan = regexScan();
   // true only for an offset inside an actual opening or self-closing tag, not rendered text that spells a directive
   const inOpeningTag = (at: number, end: number): boolean => {
     if (inComment[at] || inScript[at]) return false;
@@ -552,7 +566,7 @@ function maskComponent(text: string, vue: boolean): string {
     for (const m of text.matchAll(/\{\{([\s\S]*?)\}\}/g)) {
       const from = (m.index ?? 0) + 2;
       const to = (m.index ?? 0) + m[0].length - 2;
-      for (let i = from; i < to && i < keep.length; i++) if (!inComment[i]) keep[i] = 1;
+      for (let i = from; i < to && i < keep.length; i++) if (!inComment[i] && !inTag[i]) keep[i] = 1;
     }
   }
   const blank = (a: number, b: number): void => {
@@ -1424,7 +1438,10 @@ function registerBindingPattern(
   ordinary: Map<number, Block>,
   member?: (name: string, at: number) => void,
   defaults?: Map<number, number>,
+  patternDepth = 0,
 ): void {
+  // bound recursion so an unfinished nested destructuring pattern (`[[[[...`) cannot exhaust the stack
+  if (patternDepth > 64) return;
   let s = start;
   let e = end;
   const trim = (): void => {
@@ -1434,7 +1451,7 @@ function registerBindingPattern(
   trim();
   if (s >= e) return;
   if (code.startsWith("...", s)) {
-    registerBindingPattern(code, s + 3, e, scope, ordinary, member, defaults);
+    registerBindingPattern(code, s + 3, e, scope, ordinary, member, defaults, patternDepth + 1);
     return;
   }
   let depth = 0;
@@ -1464,12 +1481,12 @@ function registerBindingPattern(
       if (i === close || (c === "," && depth2 === 0)) {
         let a = segStart;
         let b = i;
-        if (open === "[") registerBindingPattern(code, a, b, scope, ordinary, member, defaults);
+        if (open === "[") registerBindingPattern(code, a, b, scope, ordinary, member, defaults, patternDepth + 1);
         else {
           while (a < b && /\s/.test(code[a] as string)) a++;
           while (b > a && /\s/.test(code[b - 1] as string)) b--;
           if (a < b) {
-            if (code.startsWith("...", a)) registerBindingPattern(code, a + 3, b, scope, ordinary, member, defaults);
+            if (code.startsWith("...", a)) registerBindingPattern(code, a + 3, b, scope, ordinary, member, defaults, patternDepth + 1);
             else {
               let d = 0;
               let colon = -1;
@@ -1482,8 +1499,8 @@ function registerBindingPattern(
                   break;
                 }
               }
-              if (colon >= 0) registerBindingPattern(code, colon + 1, b, scope, ordinary, member, defaults);
-              else registerBindingPattern(code, a, b, scope, ordinary, member, defaults);
+              if (colon >= 0) registerBindingPattern(code, colon + 1, b, scope, ordinary, member, defaults, patternDepth + 1);
+              else registerBindingPattern(code, a, b, scope, ordinary, member, defaults, patternDepth + 1);
             }
           }
         }
@@ -2845,7 +2862,7 @@ export const SCENE_RULES: Rule[] = [
             else if (c === ")" || c === "]" || c === "}") {
               if (depth === 0) break;
               depth--;
-            } else if (depth === 0 && (c === ";" || c === "\n" || c === ",")) break;
+            } else if (depth === 0 && (c === ";" || c === "," || (c === "\n" && !expressionContinuesLine(code, i)))) break;
             i++;
           }
           return i;
@@ -3163,18 +3180,11 @@ export const SCENE_RULES: Rule[] = [
           for (const site of paramSites.get(n) ?? []) ops.push({ at: site.at, run: () => addBinding(n, site.at, false, site.rhsAt, true) });
           for (const d of destructuredByName.get(n) ?? []) ops.push({ at: d.declAt, run: () => addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar) });
           for (const d of declsByName.get(n) ?? []) {
-            if (d.isVar && d.hasInit === false) {
-              // an initializer-free `var box;` redeclaration performs no assignment; it must not clear Box3
-              // provenance, but a fresh `var` binding still shadows an outer binding of the same name
-              ops.push({
-                at: d.at,
-                run: () => {
-                  const vs = varScopeI(d.at);
-                  if (bindingScopes.get(n)?.has(`${vs.start}|${vs.end}`)) return;
-                  addBinding(n, d.at, false, d.rhsAt, true, true, undefined, "=", false);
-                },
-              });
-              continue;
+            if (d.isVar) {
+              // a `var` binding is hoisted to the start of its owning function or script scope: it shadows an
+              // outer binding of the same name from there on, separately from any initializer at the declaration
+              ops.push({ at: d.at, run: () => { const vs = varScopeI(d.at); addShadow(n, vs.start, true, vs); } });
+              if (d.hasInit === false) continue;
             }
             ops.push({ at: d.at, run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true) });
           }
@@ -3295,20 +3305,19 @@ export const SCENE_RULES: Rule[] = [
           }
         }
         for (const alias of templateAliases) {
+          if (seenBinding(alias.name, alias.at)) continue;
           const list = bindingsByName.get(alias.name) ?? [];
-          if (!list.some((b) => b.at === alias.at)) {
-            list.push({
-              name: alias.name,
-              at: alias.at,
-              start: alias.start,
-              end: alias.end,
-              box: false,
-              self: false,
-              field: false,
-            });
-            bindingsByName.set(alias.name, list);
-            markScope(alias.name, alias.start, alias.end);
-          }
+          list.push({
+            name: alias.name,
+            at: alias.at,
+            start: alias.start,
+            end: alias.end,
+            box: false,
+            self: false,
+            field: false,
+          });
+          bindingsByName.set(alias.name, list);
+          markScope(alias.name, alias.start, alias.end);
         }
         type BoxGroup = {
           start: number;
