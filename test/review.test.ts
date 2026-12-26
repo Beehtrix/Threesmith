@@ -1033,6 +1033,50 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits(body)).toEqual([]);
     expect(hits("const box = new THREE.Box3().setFromObject(mesh);\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
   });
+  it("lets function and class declarations shadow an outer Box3", () => {
+    expect(
+      hits(
+        "const box = new THREE.Box3();\n" +
+          "function read() { class box { static getSize() { return 1; } } return box.getSize(); }\n" +
+          "read();\n",
+      ),
+    ).toEqual([]);
+    expect(
+      hits(
+        "const box = new THREE.Box3();\n" +
+          "function read() { function box() { return 1; } return box.getSize(); }\n" +
+          "read();\n",
+      ),
+    ).toEqual([]);
+  });
+
+  it("keeps Box3 defaults from destructured parameter patterns", () => {
+    const body = "function read({ box = new THREE.Box3() } = {}) { return box.getSize(); }\nread();\n";
+    expect(hits(body).map((f) => f.line)).toEqual([3]);
+    const called = "function read({ box = new THREE.Box3() } = {}) { return box.getSize(); }\nread({});\n";
+    expect(hits(called).map((f) => f.line)).toEqual([3]);
+  });
+
+  it("skips regular-expression literals inside JSX attribute expressions", () => {
+    const source = head + "const ui = <p title={/}/.source}>mesh.getWorldPosition()</p>;\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+  });
+
+  it("keeps code after JSX text that holds a URL executable", () => {
+    const source = head + "const ui = <p>https://example.com</p>;\nmesh.getWorldPosition();\n";
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
+  it("indexes containing scopes for many sibling Box3 bindings", () => {
+    let body = "";
+    for (let i = 0; i < 16000; i++) body += `function f${i}() { const box = new THREE.Box3(); }\n`;
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

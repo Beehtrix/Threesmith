@@ -222,6 +222,14 @@ function jsxTagEnd(text: string, start: number): number {
       }
       continue;
     }
+    if (braces > 0 && c === "/") {
+      // a regular expression inside `{...}` may hold `}` or `>`; skip the whole literal
+      const end = regexEnd(text, i);
+      if (end > i) {
+        i = end;
+        continue;
+      }
+    }
     if (c === "{") {
       braces++;
       i++;
@@ -562,6 +570,69 @@ function blockAtStart(blocks: Block[], start: number): Block | undefined {
     blockStartCache.set(blocks, map);
   }
   return map.get(start);
+}
+
+interface Interval<V> {
+  start: number;
+  end: number;
+  value: V;
+}
+
+interface IntervalIndex<V> {
+  /** The innermost interval that contains `at` (strict, or inclusive of its ends). */
+  at(at: number, inclusive?: boolean): V | undefined;
+  /** Every interval that contains `at`, innermost first. */
+  chain(at: number, inclusive?: boolean): V[];
+}
+
+/** Index non-crossing intervals once, so a scope query costs O(log n) instead of a scan over every block. */
+function buildIntervalIndex<V>(items: Interval<V>[]): IntervalIndex<V> {
+  const arr = items.slice().sort((a, b) => a.start - b.start || b.end - a.end);
+  const parent = new Int32Array(arr.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const it = arr[i] as Interval<V>;
+    while (stack.length) {
+      const top = arr[stack[stack.length - 1] as number] as Interval<V>;
+      if (top.end > it.start && top.end >= it.end) break;
+      stack.pop();
+    }
+    if (stack.length) parent[i] = stack[stack.length - 1] as number;
+    stack.push(i);
+  }
+  const locate = (p: number, inclusive: boolean): number => {
+    let lo = 0;
+    let hi = arr.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const it = arr[mid] as Interval<V>;
+      if (inclusive ? it.start <= p : it.start < p) {
+        idx = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return idx;
+  };
+  const holds = (it: Interval<V>, p: number, inclusive: boolean): boolean =>
+    (inclusive ? it.start <= p && it.end >= p : it.start < p && it.end > p);
+  return {
+    at(p, inclusive = false) {
+      for (let cur = locate(p, inclusive); cur >= 0; cur = parent[cur] as number) {
+        const it = arr[cur] as Interval<V>;
+        if (holds(it, p, inclusive)) return it.value;
+      }
+      return undefined;
+    },
+    chain(p, inclusive = false) {
+      const out: V[] = [];
+      for (let cur = locate(p, inclusive); cur >= 0; cur = parent[cur] as number) {
+        const it = arr[cur] as Interval<V>;
+        if (holds(it, p, inclusive)) out.push(it.value);
+      }
+      return out;
+    },
+  };
 }
 
 /** End offset (exclusive) of the statement that starts at `at`. */
@@ -1073,6 +1144,7 @@ function registerBindingPattern(
   scope: Block,
   ordinary: Map<number, Block>,
   member?: (name: string, at: number) => void,
+  defaults?: Map<number, number>,
 ): void {
   let s = start;
   let e = end;
@@ -1083,15 +1155,17 @@ function registerBindingPattern(
   trim();
   if (s >= e) return;
   if (code.startsWith("...", s)) {
-    registerBindingPattern(code, s + 3, e, scope, ordinary, member);
+    registerBindingPattern(code, s + 3, e, scope, ordinary, member, defaults);
     return;
   }
   let depth = 0;
+  let defaultAt = -1;
   for (let i = s; i < e; i++) {
     const c = code[i] as string;
     if (c === "(" || c === "[" || c === "{") depth++;
     else if (c === ")" || c === "]" || c === "}") depth--;
     else if (c === "=" && depth === 0 && code[i + 1] !== ">") {
+      defaultAt = i;
       e = i;
       break;
     }
@@ -1111,12 +1185,12 @@ function registerBindingPattern(
       if (i === close || (c === "," && depth2 === 0)) {
         let a = segStart;
         let b = i;
-        if (open === "[") registerBindingPattern(code, a, b, scope, ordinary, member);
+        if (open === "[") registerBindingPattern(code, a, b, scope, ordinary, member, defaults);
         else {
           while (a < b && /\s/.test(code[a] as string)) a++;
           while (b > a && /\s/.test(code[b - 1] as string)) b--;
           if (a < b) {
-            if (code.startsWith("...", a)) registerBindingPattern(code, a + 3, b, scope, ordinary, member);
+            if (code.startsWith("...", a)) registerBindingPattern(code, a + 3, b, scope, ordinary, member, defaults);
             else {
               let d = 0;
               let colon = -1;
@@ -1129,8 +1203,8 @@ function registerBindingPattern(
                   break;
                 }
               }
-              if (colon >= 0) registerBindingPattern(code, colon + 1, b, scope, ordinary, member);
-              else registerBindingPattern(code, a, b, scope, ordinary, member);
+              if (colon >= 0) registerBindingPattern(code, colon + 1, b, scope, ordinary, member, defaults);
+              else registerBindingPattern(code, a, b, scope, ordinary, member, defaults);
             }
           }
         }
@@ -1145,6 +1219,8 @@ function registerBindingPattern(
       if (mm && mm[1]) member(mm[1], s);
     }
     ordinary.set(s, scope);
+    // `{ box = new THREE.Box3() }`: the default initializer belongs to the destructured parameter too
+    if (defaultAt >= 0 && defaults) defaults.set(s, defaultAt + 1);
   }
 }
 
@@ -1183,8 +1259,8 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
           }
           if (code[p] === "{" || code[p] === "[") {
             const patClose = closeOf(code, p);
-            if (patClose >= 0 && patClose < i) registerBindingPattern(code, p, patClose + 1, scope, ordinary);
-            else registerBindingPattern(code, p, i, scope, ordinary);
+            if (patClose >= 0 && patClose < i) registerBindingPattern(code, p, patClose + 1, scope, ordinary, undefined, defaults);
+            else registerBindingPattern(code, p, i, scope, ordinary, undefined, defaults);
           } else {
             const pm = /^\s*(?:(?:public|private|protected|readonly|override)\s+)*(?:\.\.\.)?([\w$]+)/.exec(seg);
             if (pm) {
@@ -2243,7 +2319,7 @@ export const SCENE_RULES: Rule[] = [
       for (const f of ctx.three) {
         // same offsets as f.text: string contents blanked so a call written inside a string is not reported,
         // code inside a template's ${ ... } kept, because that code runs, and HTML/JSX markup text blanked
-        const code = executableCode(f.path, f.text);
+        const code = executableCode(f.path, /\.[jt]sx$/i.test(f.path) ? f.raw : f.text);
         // a Box3 variable counts only in the file that creates it, and only when the constructor is real code
         const boxNames = new Set<string>();
         for (const m of code.matchAll(newRe("Box3"))) {
@@ -2321,30 +2397,83 @@ export const SCENE_RULES: Rule[] = [
             if (name) catchBindings.push({ name, at, scope });
           }
         }
-        const functionScopeAt = (at: number): Block | undefined => {
-          const containers = blocks.filter((b) => at > b.start && at < b.end && isFunctionScopeBlock(code, b.start));
-          const arrows = arrowScopes.filter((b) => at >= b.start && at <= b.end);
-          return [...containers, ...arrows].sort((a, b) => a.end - a.start - (b.end - b.start))[0];
-        };
-        const inActiveConstructor = (at: number): boolean => {
-          const scopes: { start: number; end: number; constructor: boolean }[] = [];
-          for (const b of blocks) {
-            if (at <= b.start || at >= b.end) continue;
-            if (isConstructorBody(code, b.start)) scopes.push({ start: b.start, end: b.end, constructor: true });
-            else if (isFunctionScopeBlock(code, b.start)) scopes.push({ start: b.start, end: b.end, constructor: false });
-          }
-          for (const b of arrowScopes) {
-            if (at >= b.start && at <= b.end) scopes.push({ start: b.start, end: b.end, constructor: false });
-          }
-          scopes.sort((a, b) => a.end - a.start - (b.end - b.start));
-          return scopes[0]?.constructor ?? false;
-        };
+        const rootBlock: Block = { start: 0, end: code.length };
+        const blockIdx = buildIntervalIndex(blocks.map((b) => ({ start: b.start, end: b.end, value: b })));
+        const classIdx = buildIntervalIndex(
+          blocks.filter((b) => isClassBlock(code, b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
+        );
+        const staticIdx = buildIntervalIndex(
+          blocks.filter((b) => isStaticBlock(code, b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
+        );
+        const funcBlockIdx = buildIntervalIndex(
+          blocks.filter((b) => isFunctionScopeBlock(code, b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
+        );
+        const varIdx = buildIntervalIndex(
+          blocks
+            .filter((b) => isFunctionScopeBlock(code, b.start) || isStaticBlock(code, b.start))
+            .map((b) => ({ start: b.start, end: b.end, value: b })),
+        );
+        const arrowIdx = buildIntervalIndex(arrowScopes.map((b) => ({ start: b.start, end: b.end, value: b })));
+        const fnIdx = buildIntervalIndex([
+          ...blocks.filter((b) => isFunctionScopeBlock(code, b.start)).map((b) => ({ start: b.start, end: b.end, value: b })),
+          ...arrowScopes.map((b) => ({ start: b.start, end: b.end, value: b })),
+        ]);
+        const paramIdx = buildIntervalIndex(params.ranges.map((r) => ({ start: r.open, end: r.close, value: r.scope })));
         const forHeaders = forHeadersOf(code, blocks);
-        const loopScopeAt = (at: number): Block | undefined => {
-          for (const h of forHeaders) {
-            if (at > h.open && at < h.close) return h.scope;
+        const loopIdx = buildIntervalIndex(forHeaders.map((h) => ({ start: h.open, end: h.close, value: h.scope })));
+
+        const scopeAtI = (at: number): Block => blockIdx.at(at) ?? rootBlock;
+        const classAt = (at: number): Block | undefined => classIdx.at(at);
+        const paramAt = (at: number): Block | undefined => params.ordinary.get(at) ?? paramIdx.at(at);
+        const functionScopeAt = (at: number): Block | undefined => fnIdx.at(at, true);
+        const varScopeI = (at: number): Block => varIdx.at(at) ?? rootBlock;
+        const loopScopeAt = (at: number): Block | undefined => loopIdx.at(at);
+        const inActiveConstructor = (at: number): boolean => {
+          const fn = fnIdx.at(at, true);
+          return fn !== undefined && isConstructorBody(code, fn.start);
+        };
+        const inStaticInit = (at: number): boolean => {
+          if (staticIdx.at(at)) return true;
+          const cls = classAt(at);
+          if (!cls) return false;
+          let depth = 0;
+          let memberStart = cls.start + 1;
+          for (let i = cls.start + 1; i < at; i++) {
+            const c = code[i];
+            if (c === "(" || c === "[" || c === "{") depth++;
+            else if (c === ")" || c === "]" || c === "}") {
+              depth--;
+              if (c === "}" && depth === 0) memberStart = i + 1;
+            } else if (depth === 0 && (c === ";" || (c === "\n" && !expressionContinuesLine(code, i)))) memberStart = i + 1;
           }
-          return undefined;
+          return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*static\b/.test(
+            code.slice(memberStart, at),
+          );
+        };
+        const thisIsInstanceI = (at: number): boolean => {
+          const chain = blockIdx.chain(at);
+          for (let i = 0; i < chain.length; i++) {
+            const b = chain[i] as Block;
+            if (!isFunctionBody(code, b.start)) continue;
+            if (isStaticMethodBody(code, b.start)) return false;
+            if (inStaticInit(at)) return false;
+            const parent = chain[i + 1];
+            return Boolean(parent && isClassBlock(code, parent.start));
+          }
+          if (inStaticInit(at)) return false;
+          return true;
+        };
+        const inInstanceInitializerI = (at: number): boolean => {
+          const cls = classAt(at);
+          if (!cls) return false;
+          const arrow = arrowIdx.at(at, true);
+          if (arrow && arrow.start > cls.start && arrow.end <= cls.end) return false;
+          const inner = scopeAtI(at);
+          if (inner.start !== cls.start || inner.end !== cls.end) {
+            const fb = funcBlockIdx.at(at);
+            if (fb && fb.start > cls.start && fb.end <= cls.end) return false;
+          }
+          return !inStaticInit(at);
         };
         type Site = { at: number; rhsAt: number; isVar: boolean; hasInit?: boolean };
         type AssignSite = { at: number; rhsAt: number; op: string };
@@ -2411,6 +2540,23 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: c.at, scope: c.scope });
           catchByName.set(c.name, list);
         }
+        const shadowSitesByName = new Map<string, { at: number; hoisted: boolean; scope: Block }[]>();
+        const addShadowSite = (name: string, at: number, hoisted: boolean): void => {
+          if (!boxNames.has(name)) return;
+          const list = shadowSitesByName.get(name) ?? [];
+          list.push({ at, hoisted, scope: scopeAtI(at) });
+          shadowSitesByName.set(name, list);
+        };
+        for (const m of code.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
+          const idx = m.index ?? 0;
+          if (!/(?:^|[;{}\n])\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?$/.test(code.slice(Math.max(0, idx - 80), idx))) continue;
+          addShadowSite(m[1] as string, idx, true);
+        }
+        for (const m of code.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)(?=\s*(?:\{|extends\b))/g)) {
+          const idx = m.index ?? 0;
+          if (!/(?:^|[;{}\n])\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?$/.test(code.slice(Math.max(0, idx - 80), idx))) continue;
+          addShadowSite(m[1] as string, idx, false);
+        }
         const thisAssignsByName = new Map<string, AssignSite[]>();
         for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
@@ -2457,7 +2603,7 @@ export const SCENE_RULES: Rule[] = [
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
           const at = m.index ?? 0;
-          const cls = classScope(code, blocks, at);
+          const cls = classAt(at);
           if (!cls || !isDirectClassMember(at, cls)) continue;
           const list = thisAssignsByName.get(name) ?? [];
           list.push({ at, rhsAt: at + m[0].length, op: m[2] as string });
@@ -2503,9 +2649,9 @@ export const SCENE_RULES: Rule[] = [
           const isBox = op === "=" && hasInit && isBox3Initializer(code, rhsAt);
           // a `box = null` default belongs to its function: it shadows an outer Box3 there, but must not
           // overwrite the outer binding
-          const paramScope = self ? undefined : parameterScopeAt(params, at);
-          const cls = classScope(code, blocks, at);
-          const inner = scopeAt(code, blocks, at);
+          const paramScope = self ? undefined : paramAt(at);
+          const cls = classAt(at);
+          const inner = scopeAtI(at);
           const loopScope = declaration && !isVar ? loopScopeAt(at) : undefined;
           const fnScope = functionScopeAt(at);
           // an expression-bodied arrow class field has the class block as its innermost brace:
@@ -2524,7 +2670,7 @@ export const SCENE_RULES: Rule[] = [
             scope = paramScope;
           } else if (self) {
             // a nested object's own method rebinds `this`; its write does not update the enclosing class field
-            if (!thisIsInstance(code, blocks, at)) return;
+            if (!thisIsInstanceI(at)) return;
             scope = cls ?? { start: 0, end: code.length };
             // only a field initializer or constructor write outlives source order; a method write is deferred
             const ctor = inActiveConstructor(at);
@@ -2543,7 +2689,7 @@ export const SCENE_RULES: Rule[] = [
             }
             return;
           } else if (declaration) {
-            scope = isVar ? varScope(code, blocks, at) : (loopScope ?? inner);
+            scope = isVar ? varScopeI(at) : (loopScope ?? inner);
           } else {
             // an assignment updates the declaration it targets, even from a nested block; otherwise a
             // write inside `if (true) { box = ... }` would leave the outer binding in force afterwards
@@ -2572,6 +2718,27 @@ export const SCENE_RULES: Rule[] = [
           list.push(binding);
           bindingsByName.set(key, list);
         };
+        const addShadow = (name: string, at: number, hoisted: boolean, scope: Block): void => {
+          if (seenBinding(name, at)) return;
+          const fn = functionScopeAt(at);
+          const binding: BoxBinding = {
+            name,
+            at: hoisted ? scope.start : at,
+            start: scope.start,
+            end: scope.end,
+            box: false,
+            self: false,
+            field: false,
+            ...(fn ? { fn } : {}),
+          };
+          const stack = activeByName.get(name) ?? [];
+          while (stack.length && (stack[stack.length - 1] as BoxBinding).end <= at) stack.pop();
+          stack.push(binding);
+          activeByName.set(name, stack);
+          const list = bindingsByName.get(name) ?? [];
+          list.push(binding);
+          bindingsByName.set(name, list);
+        };
         for (const n of boxNames) {
           const ops: { at: number; run: () => void }[] = [];
           for (const site of paramSites.get(n) ?? []) ops.push({ at: site.at, run: () => addBinding(n, site.at, false, site.rhsAt, true) });
@@ -2581,6 +2748,7 @@ export const SCENE_RULES: Rule[] = [
           for (const a of assignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op) });
           for (const a of destructuredAssignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.at + n.length) });
           for (const a of thisAssignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, true, a.rhsAt, false, false, undefined, a.op) });
+          for (const d of shadowSitesByName.get(n) ?? []) ops.push({ at: d.at, run: () => addShadow(n, d.at, d.hoisted, d.scope) });
           ops.sort((x, y) => x.at - y.at);
           for (const op of ops) op.run();
         }
@@ -2671,7 +2839,7 @@ export const SCENE_RULES: Rule[] = [
         }
         const resolveBox = (name: string, at: number, self: boolean): BoxBinding | undefined => {
           let best: BoxBinding | undefined;
-          const initializerRead = inInstanceInitializer(code, blocks, at, arrowScopes);
+          const initializerRead = inInstanceInitializerI(at);
           const constructorRead = inActiveConstructor(at);
           const callFn = functionScopeAt(at);
           for (const b of bindingsByName.get((self ? "this." : "") + name) ?? []) {
@@ -2713,7 +2881,7 @@ export const SCENE_RULES: Rule[] = [
         for (const n of boxNames) {
           for (const c of callsByName.get(n) ?? []) {
             // a nested object's own method rebinds `this`, so a class field only applies where `this` is the instance
-            if (c.self && !thisIsInstance(code, blocks, c.index)) continue;
+            if (c.self && !thisIsInstanceI(c.index)) continue;
             if (resolveBox(n, c.index, c.self)?.box) box(c.method, n, c.at);
           }
         }
@@ -2750,7 +2918,7 @@ export const SCENE_RULES: Rule[] = [
           if (method === "getSize" || method === "getCenter") continue;
           const self = Boolean(m[1]);
           const at = m.index ?? 0;
-          if (self && !thisIsInstance(code, blocks, at)) continue;
+          if (self && !thisIsInstanceI(at)) continue;
           if (!resolveBox(name, at, self)?.box) continue;
           const close = closeOf(code, at + m[0].length - 1);
           if (close >= 0) followBoxChain(close, name);
