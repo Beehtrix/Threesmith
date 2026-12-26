@@ -55,6 +55,26 @@ interface DelimiterIndex {
 
 const delimiterCache: { text: string; index: DelimiterIndex }[] = [];
 
+/** True when the `class` keyword at `classAt` starts a class declaration rather than a class expression. */
+function classOpensBlock(src: string, classAt: number): boolean {
+  let at = classAt - 1;
+  for (;;) {
+    while (at >= 0 && /\s/.test(src[at] as string)) at--;
+    if (at < 0) return true;
+    const ch = src[at] as string;
+    if (/[A-Za-z_$]/.test(ch)) {
+      const w = /([A-Za-z_$][\w$]*)$/.exec(src.slice(Math.max(0, at - 20), at + 1))?.[1] ?? "";
+      if (w === "export" || w === "default" || w === "declare" || w === "abstract") {
+        at -= w.length;
+        continue;
+      }
+      // `new class {}`, `return class {}`, `yield class {}`: a class expression, so its body is an expression
+      return !/^(?:new|return|yield|await|throw|case|of|in|void|typeof|delete|instanceof)$/.test(w);
+    }
+    return ch === ";" || ch === "{" || ch === "}";
+  }
+}
+
 /** True when the `{` at `open` starts a statement block (not an object literal or expression body). */
 function braceOpensBlock(src: string, open: number, match: Int32Array): boolean {
   let k = open - 1;
@@ -98,9 +118,12 @@ function braceOpensBlock(src: string, open: number, match: Int32Array): boolean 
   }
   if (prev === ">") return false; // `=> {` arrow body
   const word = /([A-Za-z_$][\w$]*)$/.exec(src.slice(Math.max(0, k - 20), k + 1))?.[1];
-  if (word && /^(?:else|try|finally|do|class|extends|interface|enum|namespace)$/.test(word)) return true;
+  if (word === "class") return classOpensBlock(src, k - word.length + 1);
+  if (word && /^(?:else|try|finally|do|interface|enum|namespace)$/.test(word)) return true;
   const before = src.slice(Math.max(0, k - 120), k + 1);
-  return /\bclass\b[^{};]*$/.test(before) || /\bstatic\s*$/.test(before);
+  const cm = /\bclass\b[^{};]*$/.exec(before);
+  if (cm) return classOpensBlock(src, Math.max(0, k - 120) + cm.index);
+  return /\bstatic\s*$/.test(before);
 }
 
 /** End (exclusive) of the regex literal that starts at `i`, or `i + 1` when it ends before any closer. */
@@ -128,10 +151,36 @@ function delimiterIndex(src: string): DelimiterIndex {
   const match = new Int32Array(n).fill(-1);
   const control = new Uint8Array(n);
   const block = new Uint8Array(n);
-  const stack: { open: number; ch: string; control: boolean; block: boolean }[] = [];
+  interface Delim {
+    open: number;
+    ch: string;
+    control: boolean;
+    block: boolean;
+    dead: boolean;
+  }
+  // per delimiter kind, openers in source order: an unmatched closer costs nothing, each opener is popped once
+  const openers: Record<string, Delim[]> = { "(": [], "{": [], "[": [] };
+  const stack: Delim[] = [];
+  const push = (d: Delim): void => {
+    stack.push(d);
+    openers[d.ch]?.push(d);
+  };
   let i = 0;
   while (i < n) {
     const c = src[i] as string;
+    const top = stack[stack.length - 1];
+    if (top?.ch === "`") {
+      // template literal text: only escapes, the closing backtick and `${` matter
+      if (c === "\\") i += 2;
+      else if (c === "`") {
+        stack.pop();
+        i++;
+      } else if (c === "$" && src[i + 1] === "{") {
+        push({ open: i + 1, ch: "{", control: false, block: false, dead: false });
+        i += 2;
+      } else i++;
+      continue;
+    }
     if (c === "/") {
       const d = src[i + 1];
       if (d === "/") {
@@ -159,7 +208,9 @@ function delimiterIndex(src: string): DelimiterIndex {
       continue;
     }
     if (c === "`") {
-      i = templateEnd(src, i);
+      // code: a backtick starts a template literal (template text is handled above while it is on top of the stack)
+      push({ open: i, ch: "`", control: false, block: false, dead: false });
+      i++;
       continue;
     }
     if (c === "\"" || c === "'") {
@@ -183,19 +234,20 @@ function delimiterIndex(src: string): DelimiterIndex {
         }
       }
       const isBlock = c === "{" && braceOpensBlock(src, i, match);
-      stack.push({ open: i, ch: c, control: isControl, block: isBlock });
+      push({ open: i, ch: c, control: isControl, block: isBlock, dead: false });
     } else if (c === ")" || c === "}" || c === "]") {
       const open = c === ")" ? "(" : c === "}" ? "{" : "[";
       // tolerant: pop to the nearest matching opener, so an unbalanced brace cannot corrupt later pairs
-      let s = stack.length - 1;
-      while (s >= 0 && (stack[s] as { ch: string }).ch !== open) s--;
-      if (s >= 0) {
-        const top = stack[s] as { open: number; ch: string; control: boolean; block: boolean };
-        stack.length = s;
-        match[top.open] = i;
-        match[i] = top.open;
-        if (top.control) control[i] = 1;
-        if (top.block) block[i] = 1;
+      const list = openers[open] as Delim[];
+      while (list.length && (list[list.length - 1] as Delim).dead) list.pop();
+      const matched = list.pop();
+      if (matched) {
+        while (stack.length && stack[stack.length - 1] !== matched) (stack.pop() as Delim).dead = true;
+        stack.pop();
+        match[matched.open] = i;
+        match[i] = matched.open;
+        if (matched.control) control[i] = 1;
+        if (matched.block) block[i] = 1;
       }
     }
     i++;

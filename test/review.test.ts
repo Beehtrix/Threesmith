@@ -1371,6 +1371,54 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "rel.jsx": relation }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
   });
 
+  it("recovers from many unmatched delimiters in linear time", () => {
+    const source = "import * as THREE from 'three';\n" + "[".repeat(60000) + ")".repeat(60000) + " / 2;";
+    const started = performance.now();
+    const stripped = stripComments(source);
+    expect(stripped).toHaveLength(source.length);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("indexes var bindings by scope so sibling shadow declarations stay fast", () => {
+    const source =
+      "import * as THREE from 'three';\nconst box = new THREE.Box3();\n" + "function fN() { var box; }\n".repeat(36000);
+    const started = performance.now();
+    const findings = reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1500);
+  });
+
+  it("keeps a class expression body an expression before a division slash", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const n = new class { valueOf() { return 2; } } / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    expect(reviewFiles({ "a.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
+  it("shadows a script Box3 with a shorthand Vue slot binding", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <Child #default="{ box }">{{ box.getSize() }}</Child>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("skips literal braces inside Svelte template expressions", () => {
+    const script = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const callInString = "<script>\n" + script + "</script>\n<p>{\"}\" + mesh.getWorldPosition()}</p>\n";
+    expect(reviewFiles({ "App.svelte": callInString }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([5]);
+    const textAfterBrace = "<script>\n" + script + "</script>\n<p>{\"{\"} mesh.getWorldPosition()</p>\n";
+    expect(reviewFiles({ "App.svelte": textAfterBrace }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("classifies slashes inside template interpolations", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const value = `${(() => { if (true) /mesh.getWorldPosition()/.test('x'); return ''; })()}`;\n";
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

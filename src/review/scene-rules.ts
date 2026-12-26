@@ -538,6 +538,40 @@ function maskComponent(text: string, vue: boolean): string {
         if (ch !== "\n") out[i] = " ";
         continue;
       }
+      if (braces > 0 && ch !== "{" && ch !== "}") {
+        // inside a Svelte expression: skip JavaScript strings, templates, comments and regex literals
+        // so a literal `{` or `}` neither hides nor invents executable code
+        if (ch === '"' || ch === "'" || ch === "`") {
+          let j = i + 1;
+          while (j < b && j < text.length) {
+            const q = text[j] as string;
+            if (q === "\\") {
+              j += 2;
+              continue;
+            }
+            if (ch === "`" ? q === "`" : q === ch || q === "\n") break;
+            j++;
+          }
+          i = j;
+          continue;
+        }
+        if (ch === "/" && text[i + 1] === "/") {
+          while (i + 1 < b && i + 1 < text.length && text[i + 1] !== "\n") i++;
+          continue;
+        }
+        if (ch === "/" && text[i + 1] === "*") {
+          const close = text.indexOf("*/", i + 2);
+          i = close < 0 || close + 2 > b ? b : close + 1;
+          continue;
+        }
+        if (ch === "/") {
+          const end = regexEnd(text, i);
+          if (end > i && end <= b) {
+            i = end - 1;
+            continue;
+          }
+        }
+      }
       if (ch === "{") {
         braces++;
         continue;
@@ -2930,6 +2964,16 @@ export const SCENE_RULES: Rule[] = [
         }
         const bindingsByName = new Map<string, BoxBinding[]>();
         const bindingOffsets = new Map<string, Set<number>>();
+        // scope keys (start|end) already seen for a name, so a same-scope redeclaration is found in O(1)
+        const bindingScopes = new Map<string, Set<string>>();
+        const markScope = (name: string, start: number, end: number): void => {
+          let scopes = bindingScopes.get(name);
+          if (!scopes) {
+            scopes = new Set();
+            bindingScopes.set(name, scopes);
+          }
+          scopes.add(`${start}|${end}`);
+        };
         const activeByName = new Map<string, BoxBinding[]>();
         const seenBinding = (key: string, at: number): boolean => {
           let seen = bindingOffsets.get(key);
@@ -3055,6 +3099,7 @@ export const SCENE_RULES: Rule[] = [
           }
           list.push(binding);
           bindingsByName.set(key, list);
+          markScope(key, binding.start, binding.end);
         };
         const addShadow = (name: string, at: number, hoisted: boolean, scope: Block): void => {
           if (seenBinding(name, at)) return;
@@ -3076,6 +3121,7 @@ export const SCENE_RULES: Rule[] = [
           const list = bindingsByName.get(name) ?? [];
           list.push(binding);
           bindingsByName.set(name, list);
+          markScope(name, binding.start, binding.end);
         };
         for (const n of boxNames) {
           const ops: { at: number; run: () => void }[] = [];
@@ -3089,8 +3135,7 @@ export const SCENE_RULES: Rule[] = [
                 at: d.at,
                 run: () => {
                   const vs = varScopeI(d.at);
-                  const existing = bindingsByName.get(n) ?? [];
-                  if (existing.some((b) => b.start === vs.start && b.end === vs.end)) return;
+                  if (bindingScopes.get(n)?.has(`${vs.start}|${vs.end}`)) return;
                   addBinding(n, d.at, false, d.rhsAt, true, true, undefined, "=", false);
                 },
               });
@@ -3188,7 +3233,7 @@ export const SCENE_RULES: Rule[] = [
             const range = vueElementRange(valStart);
             addAliasNames(alias, valStart, range.start, range.end);
           }
-          for (const m of f.text.matchAll(/\b(?:v-slot(?::[\w.-]+)?|#[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+          for (const m of f.text.matchAll(/(?:\bv-slot(?::[\w.-]+)?|(?<![\w-])#[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
             const val = m[1] ?? m[2] ?? "";
             if (!val) continue;
             const matchStart = m.index ?? 0;
@@ -3227,6 +3272,7 @@ export const SCENE_RULES: Rule[] = [
               field: false,
             });
             bindingsByName.set(alias.name, list);
+            markScope(alias.name, alias.start, alias.end);
           }
         }
         type BoxGroup = {
