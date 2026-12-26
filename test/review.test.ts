@@ -1595,6 +1595,41 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(findings).toEqual([]);
   });
 
+  it("reuses statement endpoints for nested unbraced loops", () => {
+    const source = "import * as THREE from 'three';\n" + "for (;;) ".repeat(8000);
+    const started = performance.now();
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("computes assignment endpoints once for long chained assignments", () => {
+    const source =
+      "import * as THREE from 'three';\nlet box = new THREE.Box3();\n" + "box = ".repeat(16000) + "box;\n";
+    const started = performance.now();
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("skips comments when identifying function-expression bodies", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const n = new function /* scalar */ Value() { this.valueOf = () => 4; } / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "output-encoding")).toEqual([]);
+  });
+
+  it("treats method and constructor parameter defaults as deferred reads", () => {
+    const method =
+      "import * as THREE from 'three';\n" +
+      "class B { size(v = this.box.getSize()) {} box = new THREE.Box3(); }\n" +
+      "new B().size();\n";
+    expect(reviewFiles({ "main.js": method }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([2]);
+    const ctor =
+      "import * as THREE from 'three';\n" +
+      "class B { constructor(v = this.box.getSize()) {} box = new THREE.Box3(); }\n" +
+      "new B();\n";
+    expect(reviewFiles({ "main.js": ctor }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([2]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

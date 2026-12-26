@@ -93,7 +93,9 @@ function braceOpensBlock(src: string, open: number, match: Int32Array): boolean 
     if (/\b(?:return|typeof|void|await|yield|delete|in|of|new)\s*$/.test(before)) return false;
     // `const n = function f() {} / 2`: a function expression body is an expression, so `/` divides it
     const head = src.slice(Math.max(0, paren - 100), paren);
-    const fm = /\bfunction\s*\*?(?:\s+[A-Za-z_$][\w$]*)?\s*$/.exec(head);
+    // skip comments and whitespace between the function keyword, optional `*` and optional name
+    const gap = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*)*`;
+    const fm = new RegExp(String.raw`(?<![\w$])function${gap}(?:\*${gap})?(?:[A-Za-z_$][\w$]*${gap})?$`).exec(head);
     if (fm) {
       let at = paren - fm[0].length - 1;
       let expr = false;

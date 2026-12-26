@@ -1067,55 +1067,70 @@ function simpleStatementEnd(code: string, blocks: Block[], i: number): number {
 }
 
 /** End offset (exclusive) of the statement that starts at `at`. */
-function statementEnd(code: string, blocks: Block[], at: number): number {
+function statementEnd(code: string, blocks: Block[], at: number, cache?: Map<number, number>): number {
   // an explicit stack of pending `if` bodies: deeply nested unbraced `if (true) if (true) ...` stays iterative
   const ifEnds: number[] = [];
+  const visited: number[] = [];
+  const remember = (end: number): number => {
+    if (cache) for (const v of visited) cache.set(v, end);
+    visited.length = 0;
+    return end;
+  };
   let pos = at;
   for (;;) {
     let i = pos;
     while (i < code.length && /\s/.test(code[i] as string)) i++;
     let end: number;
-    if (i >= code.length) end = i;
+    const cached = cache?.get(i);
+    if (cached !== undefined) end = cached;
     else {
-      const control = /^(if|for|while|with)\b/.exec(code.slice(i, i + 10));
-      if (control) {
-        let j = i + control[0].length;
-        while (j < code.length && /\s/.test(code[j] as string)) j++;
-        if (code.startsWith("await", j) && !/[\w$]/.test(code[j + 5] ?? "")) {
-          j = skipSpace(code, j + 5);
-        }
-        if (code[j] === "(") {
-          const close = closeOf(code, j);
-          if (close < 0) end = code.length;
-          else {
-            if (control[1] === "if") ifEnds.push(close + 1);
-            pos = close + 1;
-            continue;
+      const chainIndex = visited.length;
+      visited.push(i);
+      if (i >= code.length) end = i;
+      else {
+        const control = /^(if|for|while|with)\b/.exec(code.slice(i, i + 10));
+        if (control) {
+          let j = i + control[0].length;
+          while (j < code.length && /\s/.test(code[j] as string)) j++;
+          if (code.startsWith("await", j) && !/[\w$]/.test(code[j + 5] ?? "")) {
+            j = skipSpace(code, j + 5);
           }
-        } else if (j > i) {
-          pos = j;
-          continue;
+          if (code[j] === "(") {
+            const close = closeOf(code, j);
+            if (close < 0) end = code.length;
+            else {
+              if (control[1] === "if") ifEnds.push(chainIndex);
+              pos = close + 1;
+              continue;
+            }
+          } else if (j > i) {
+            pos = j;
+            continue;
+          } else {
+            end = simpleStatementEnd(code, blocks, i);
+          }
         } else {
           end = simpleStatementEnd(code, blocks, i);
         }
-      } else {
-        end = simpleStatementEnd(code, blocks, i);
       }
     }
-    // an `if` body just ended here: an `else` branch extends the same statement
+    // an `if` body just ended here: an `else` branch extends the same statement and its containers,
+    // but not the `if` body statements that ended before it
     let continued = false;
     while (ifEnds.length) {
-      ifEnds.pop();
+      const owner = ifEnds.pop() as number;
       let k = end;
       while (k < code.length && /\s/.test(code[k] as string)) k++;
       if (code.startsWith("else", k) && !/[\w$]/.test(code[k + 4] ?? "")) {
+        if (cache) for (let idx = owner + 1; idx < visited.length; idx++) cache.set(visited[idx] as number, end);
+        visited.length = owner + 1;
         pos = k + 4;
         continued = true;
         break;
       }
     }
     if (continued) continue;
-    return end;
+    return remember(end);
   }
 }
 
@@ -1138,6 +1153,8 @@ interface ForHeader {
 /** Every `for (...)` header and the scope of its loop, built in one pass: a `let`/`const` there lives for the loop only. */
 function forHeadersOf(code: string, blocks: Block[]): ForHeader[] {
   const out: ForHeader[] = [];
+  // nested unbraced loops share statement endpoints, so one walk answers all of them
+  const endCache = new Map<number, number>();
   for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(/g)) {
     const open = (m.index ?? 0) + m[0].length - 1;
     const close = closeOf(code, open);
@@ -1149,7 +1166,7 @@ function forHeadersOf(code: string, blocks: Block[]): ForHeader[] {
       const body = blockAtStart(blocks, bodyStart);
       if (body) scope = { start: open, end: body.end };
     }
-    if (!scope) scope = { start: open, end: statementEnd(code, blocks, bodyStart) };
+    if (!scope) scope = { start: open, end: statementEnd(code, blocks, bodyStart, endCache) };
     out.push({ open, close, scope });
   }
   return out;
@@ -1175,6 +1192,7 @@ interface ParamRange {
   open: number;
   close: number;
   scope: Block;
+  body: Block;
 }
 
 interface ParamIndex {
@@ -1688,7 +1706,7 @@ function buildParamIndex(code: string, blocks: Block[]): ParamIndex {
     // a parameter shadows the outer name from the signature on, so later default initializers see it too
     const scope = { start: open, end: bodyScope.end };
     const isCtor = /\bconstructor\s*$/.test(code.slice(Math.max(0, open - 30), open));
-    ranges.push({ open, close, scope });
+    ranges.push({ open, close, scope, body: bodyScope });
     let depth = 0;
     let segStart = open + 1;
     for (let i = open + 1; i <= close; i++) {
@@ -2873,17 +2891,25 @@ export const SCENE_RULES: Rule[] = [
           ...arrowScopes.map((b) => ({ start: b.start, end: b.end, value: b })),
         ]);
         const paramIdx = buildIntervalIndex(params.ranges.map((r) => ({ start: r.open, end: r.close, value: r.scope })));
+        const paramBodyIdx = buildIntervalIndex(params.ranges.map((r) => ({ start: r.open, end: r.close, value: r.body })));
         const forHeaders = forHeadersOf(code, blocks);
         const loopIdx = buildIntervalIndex(forHeaders.map((h) => ({ start: h.open, end: h.close, value: h.scope })));
 
         const scopeAtI = (at: number): Block => blockIdx.at(at) ?? rootBlock;
         const classAt = (at: number): Block | undefined => classIdx.at(at);
         const paramAt = (at: number): Block | undefined => params.ordinary.get(at) ?? paramIdx.at(at);
-        const functionScopeAt = (at: number): Block | undefined => fnIdx.at(at, true);
+        // parameter defaults run in the function's context when it is called, not at declaration time
+        const paramBodyAt = (at: number): Block | undefined => paramBodyIdx.at(at);
+        const functionScopeAt = (at: number): Block | undefined => fnIdx.at(at, true) ?? paramBodyAt(at);
+        const fnContains = (fn: Block, at: number): boolean => {
+          if (at >= fn.start && at <= fn.end) return true;
+          const pb = paramBodyAt(at);
+          return pb !== undefined && pb.start === fn.start && pb.end === fn.end;
+        };
         const varScopeI = (at: number): Block => varIdx.at(at) ?? rootBlock;
         const loopScopeAt = (at: number): Block | undefined => loopIdx.at(at);
         const inActiveConstructor = (at: number): boolean => {
-          const fn = fnIdx.at(at, true);
+          const fn = functionScopeAt(at);
           return fn !== undefined && isConstructorBody(code, fn.start);
         };
         // Each class member's start offset and whether it is `static`, indexed once so a write does not rescan
@@ -2948,6 +2974,7 @@ export const SCENE_RULES: Rule[] = [
         const inInstanceInitializerI = (at: number): boolean => {
           const cls = classAt(at);
           if (!cls) return false;
+          if (paramBodyAt(at)) return false;
           const arrow = arrowIdx.at(at, true);
           if (arrow && arrow.start > cls.start && arrow.end <= cls.end) return false;
           const inner = scopeAtI(at);
@@ -2993,11 +3020,16 @@ export const SCENE_RULES: Rule[] = [
         }
         // End of the right-hand expression of an assignment: the replacement binding becomes visible only here,
         // so reads inside `box = box.getSize()` still see the earlier binding.
+        const assignmentEndCache = new Int32Array(code.length + 1);
         const assignmentEnd = (from: number): number => {
+          const cached = assignmentEndCache[from] as number;
+          if (cached !== 0) return cached;
+          const visited: number[] = [];
           let i = from;
           let depth = 0;
           while (i < code.length) {
             const c = code[i] as string;
+            if (depth === 0) visited.push(i);
             if (c === "'" || c === '"' || c === "`") {
               i++;
               while (i < code.length && code[i] !== c) {
@@ -3014,6 +3046,8 @@ export const SCENE_RULES: Rule[] = [
             } else if (depth === 0 && (c === ";" || c === "," || (c === "\n" && !expressionContinuesLine(code, i)))) break;
             i++;
           }
+          // every depth-0 position on this expression shares the same terminator
+          for (const v of visited) assignmentEndCache[v] = i;
           return i;
         };
         const assignsByName = new Map<string, AssignSite[]>();
@@ -3294,7 +3328,7 @@ export const SCENE_RULES: Rule[] = [
                   b.at < at &&
                   b.start <= at &&
                   at <= b.end &&
-                  !(b.fn && (at < b.fn.start || at > b.fn.end))
+                  !(b.fn && !fnContains(b.fn, at))
                 ) {
                   keepsBox = b.box;
                   break;
@@ -3602,7 +3636,7 @@ export const SCENE_RULES: Rule[] = [
               }
               // a write inside a function or method body only applies where that function runs; it must not
               // override an enclosing-scope call merely because its source offset is earlier
-              if (!g.field && g.fn && (at < g.fn.start || at > g.fn.end)) continue;
+              if (!g.field && g.fn && !fnContains(g.fn, at)) continue;
               // a field initializer read runs before the constructor body, so a later constructor write does not apply
               if (initializerRead && g.init === "constructor") continue;
               // source order only decides when the write and read run in the same execution context; a captured
