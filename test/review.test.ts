@@ -1114,6 +1114,32 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(performance.now() - started).toBeLessThan(3000);
   });
 
+  it("indexes direct class members for many Box3 fields", () => {
+    let fields = "";
+    for (let i = 0; i < 12000; i++) fields += `  b${i} = new THREE.Box3();\n`;
+    const started = performance.now();
+    expect(hits(`class B {\n${fields}}\n`)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("reuses regex-scan state while masking JSX", () => {
+    const source = "import * as THREE from 'three';\n" + "(/[".repeat(32000);
+    const started = performance.now();
+    expect(reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("preserves Box3 provenance across initializer-free var redeclarations", () => {
+    expect(hits("var box = new THREE.Box3();\nvar box;\nbox.getSize();\n").map((f) => f.line)).toEqual([5]);
+    expect(hits("var box = new THREE.Box3();\n{ var box; }\nbox.getSize();\n").map((f) => f.line)).toEqual([5]);
+  });
+
+  it("keeps code active after multiline quoted JSX attributes", () => {
+    const source = head + 'const ui = <p title="first\nsecond">hi</p>; mesh.getWorldPosition();\n';
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assignedName, buildExports, callArgs, closeOf, esc, legacy, loopBodies, splitTop, usesOf, whole } from "./parse.js";
-import { regexEnd, regexScan, type SourceFile } from "./source.js";
+import { regexEnd, regexScan, type RegexScan, type SourceFile } from "./source.js";
 import type { Ctx, Report, Rule } from "./types.js";
 
 /**
@@ -175,7 +175,7 @@ function skipAngleGroup(text: string, at: number): number {
 }
 
 /** End of a JSX tag starting at `start` (the `<`), or -1 when it is not a tag. */
-function jsxTagEnd(text: string, start: number): number {
+function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
   let i = start + 1;
   if (text[i] === "/") i++;
   if (text[i] === ">") return i + 1;
@@ -195,9 +195,9 @@ function jsxTagEnd(text: string, start: number): number {
       // a quoted attribute value may hold `>` (or `<`) that is not the end of the tag
       const quote = c;
       i++;
+      // JSX attribute strings may span lines; a newline does not end them
       while (i < text.length && text[i] !== quote) {
         if (text[i] === "\\") i++;
-        else if (text[i] === "\n") return -1;
         i++;
       }
       if (i >= text.length) return -1;
@@ -224,7 +224,7 @@ function jsxTagEnd(text: string, start: number): number {
     }
     if (braces > 0 && c === "/") {
       // a regular expression inside `{...}` may hold `}` or `>`; skip the whole literal
-      const end = regexEnd(text, i);
+      const end = regexEnd(text, i, scan);
       if (end > i) {
         i = end;
         continue;
@@ -256,8 +256,8 @@ interface JsxTag {
 }
 
 /** Parse the JSX tag starting at `start` (the `<`), or undefined when it is not a tag. */
-function jsxTagAtStart(text: string, start: number): JsxTag | undefined {
-  const end = jsxTagEnd(text, start);
+function jsxTagAtStart(text: string, start: number, scan?: RegexScan): JsxTag | undefined {
+  const end = jsxTagEnd(text, start, scan);
   if (end <= 0) return undefined;
   let inner = text.slice(start + 1, end - 1).trim();
   const closing = inner.startsWith("/");
@@ -293,6 +293,7 @@ function isTypeArgumentList(text: string, start: number, tag: JsxTag): boolean {
 /** Blank JSX text nodes while keeping `{...}` expression containers executable, in one linear pass. */
 function maskJsxText(text: string): string {
   const out = text.split("");
+  const regexes = regexScan();
   const blank = (pos: number): void => {
     if (out[pos] !== "\n") out[pos] = " ";
   };
@@ -358,14 +359,17 @@ function maskJsxText(text: string): string {
     while (j < stop) {
       const c = text[j] as string;
       if (c === '"' || c === "'") {
+        // JSX attribute strings may span lines; blank quotes and content so the later JavaScript string mask
+        // cannot read a closing attribute quote as a new opener
         const quote = c;
-        j++;
-        while (j < stop && text[j] !== quote) {
-          if (text[j] === "\\") j++;
-          else if (text[j] === "\n") break;
-          j++;
+        let k = j + 1;
+        while (k < stop && text[k] !== quote) {
+          if (text[k] === "\\") k++;
+          k++;
         }
-        j++;
+        const last = Math.min(k, stop - 1);
+        for (let p = j; p <= last; p++) blank(p);
+        j = k < stop ? k + 1 : stop;
         continue;
       }
       if (c === "{") {
@@ -390,7 +394,7 @@ function maskJsxText(text: string): string {
           continue;
         }
         if (c === "<") {
-          const tag = jsxTagAtStart(text, i);
+          const tag = jsxTagAtStart(text, i, regexes);
           // already inside JSX text: a `<` starts a tag, never a JavaScript type-argument list
           if (tag) {
             if (tag.kind !== "close") scanTagAttrs(tag);
@@ -434,7 +438,7 @@ function maskJsxText(text: string): string {
         continue;
       }
       if (c === "/") {
-        const end = regexEnd(text, i);
+        const end = regexEnd(text, i, regexes);
         if (end > i && end <= limit) {
           i = end;
           continue;
@@ -448,7 +452,7 @@ function maskJsxText(text: string): string {
         }
       }
       if (c === "<") {
-        const tag = jsxTagAtStart(text, i);
+        const tag = jsxTagAtStart(text, i, regexes);
         if (tag && !isTypeArgumentList(text, i, tag)) {
           if (tag.kind === "self") {
             scanTagAttrs(tag);
@@ -2572,34 +2576,33 @@ export const SCENE_RULES: Rule[] = [
           list.push({ at: a.at, rhsAt: a.at + a.name.length, op: "destructuring" });
           thisAssignsByName.set(a.name, list);
         }
+        // Bracket depth before each position, so direct class-member checks are constant time instead of
+        // rescanning the class prefix for every field.
+        const depthBefore = new Int32Array(code.length + 1);
+        for (let i = 0; i < code.length; i++) {
+          const c = code[i];
+          depthBefore[i + 1] =
+            (depthBefore[i] as number) + (c === "(" || c === "[" || c === "{" ? 1 : c === ")" || c === "]" || c === "}" ? -1 : 0);
+        }
         // A type-annotated class field (`box: THREE.Box3 = new THREE.Box3()`) is an instance field too:
         // only accept members directly in a class body, not typed parameters or typed local variables.
-        const isDirectClassMember = (at: number, cls: Block): boolean => {
-          let depth = 0;
-          for (let i = cls.start + 1; i < at; i++) {
-            const c = code[i];
-            if (c === "(" || c === "[" || c === "{") depth++;
-            else if (c === ")" || c === "]" || c === "}") depth--;
+        const directClassPrefix = (at: number, cls: Block, allowStatic: boolean): boolean => {
+          const base = depthBefore[cls.start + 1] as number;
+          if (depthBefore[at] !== base) return false;
+          let j = at - 1;
+          while (j > cls.start) {
+            const c = code[j];
+            if ((c === ";" || c === "\n" || c === "{") && depthBefore[j] === base) break;
+            if (c === "}" && depthBefore[j] === base + 1) break;
+            j--;
           }
-          if (depth !== 0) return false;
-          const before = code.slice(cls.start + 1, at);
-          const sep = Math.max(before.lastIndexOf(";"), before.lastIndexOf("}"), before.lastIndexOf("{"), before.lastIndexOf("\n"));
-          const since = before.slice(sep + 1);
-          return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
+          const since = code.slice(j + 1, at);
+          return allowStatic
+            ? /^\s*(?:(?:public|private|protected|static|readonly|declare|override|abstract|accessor)\s+)*$/.test(since)
+            : /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
         };
-        const isDirectClassFieldDeclaration = (at: number, cls: Block): boolean => {
-          let depth = 0;
-          for (let i = cls.start + 1; i < at; i++) {
-            const c = code[i];
-            if (c === "(" || c === "[" || c === "{") depth++;
-            else if (c === ")" || c === "]" || c === "}") depth--;
-          }
-          if (depth !== 0) return false;
-          const before = code.slice(cls.start + 1, at);
-          const sep = Math.max(before.lastIndexOf(";"), before.lastIndexOf("}"), before.lastIndexOf("{"), before.lastIndexOf("\n"));
-          const since = before.slice(sep + 1);
-          return /^\s*(?:(?:public|private|protected|static|readonly|declare|override|abstract|accessor)\s+)*$/.test(since);
-        };
+        const isDirectClassMember = (at: number, cls: Block): boolean => directClassPrefix(at, cls, false);
+        const isDirectClassFieldDeclaration = (at: number, cls: Block): boolean => directClassPrefix(at, cls, true);
         for (const m of code.matchAll(/(?<![#\w$.])([A-Za-z_$][\w$]*)\s*\??:\s*[\w$.<>\[\]|&,\s]+?(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {
           const name = m[1] as string;
           if (!boxNames.has(name)) continue;
@@ -2760,7 +2763,11 @@ export const SCENE_RULES: Rule[] = [
           const ops: { at: number; run: () => void }[] = [];
           for (const site of paramSites.get(n) ?? []) ops.push({ at: site.at, run: () => addBinding(n, site.at, false, site.rhsAt, true) });
           for (const d of destructuredByName.get(n) ?? []) ops.push({ at: d.declAt, run: () => addBinding(n, d.declAt, false, d.at + n.length, true, d.isVar) });
-          for (const d of declsByName.get(n) ?? []) ops.push({ at: d.at, run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true) });
+          for (const d of declsByName.get(n) ?? []) {
+            // an initializer-free `var box;` redeclaration performs no assignment; it must not clear Box3 provenance
+            if (d.isVar && d.hasInit === false) continue;
+            ops.push({ at: d.at, run: () => addBinding(n, d.at, false, d.rhsAt, true, d.isVar, undefined, "=", d.hasInit ?? true) });
+          }
           for (const c of catchByName.get(n) ?? []) ops.push({ at: c.at, run: () => addBinding(n, c.at, false, c.at + n.length, true, false, c.scope) });
           for (const a of assignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.rhsAt, false, false, undefined, a.op) });
           for (const a of destructuredAssignsByName.get(n) ?? []) ops.push({ at: a.at, run: () => addBinding(n, a.at, false, a.at + n.length) });
