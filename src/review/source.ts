@@ -42,6 +42,52 @@ export interface RegexScan {
 /** A fresh RegexScan: make one per pass over a text, and pass it to every regexEnd call of that pass. */
 export const regexScan = (): RegexScan => ({ from: -1, to: -1 });
 
+/** The offset of the `(` or `{` that matches the closer at `close`, or -1. */
+function openerOf(src: string, close: number): number {
+  const open = src[close] === ")" ? "(" : "{";
+  let depth = 0;
+  for (let i = close; i >= 0; i--) {
+    if (src[i] === src[close]) depth++;
+    else if (src[i] === open) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** True when the `)` at `close` ends the condition of `if`, `while`, `for` or `with`, so the next `/` starts a regex. */
+function closesControlParen(src: string, close: number): boolean {
+  const open = openerOf(src, close);
+  if (open < 0) return false;
+  return /\b(?:if|while|for(?:\s+await)?|with)\s*$/.test(src.slice(Math.max(0, open - 20), open));
+}
+
+/** True when the `}` at `close` ends a statement block (not an object literal or expression), so the next `/` starts a regex. */
+function closesBlockBrace(src: string, close: number): boolean {
+  const open = openerOf(src, close);
+  if (open < 0) return false;
+  let k = open - 1;
+  while (k >= 0 && /\s/.test(src[k] as string)) k--;
+  if (k < 0) return true;
+  const prev = src[k] as string;
+  if (prev === ";" || prev === "{" || prev === "}") return true;
+  if (prev === ")") {
+    const paren = openerOf(src, k);
+    if (paren < 0) return false;
+    const before = src.slice(Math.max(0, paren - 30), paren);
+    if (/\b(?:if|while|for(?:\s+await)?|with|switch|catch)\s*$/.test(before)) return true;
+    // a function or method signature: `function f() {`, `m() {`, `constructor() {`
+    const p = paren - 1;
+    return p >= 0 && /[A-Za-z_$)\]]/.test(src[p] as string) && !/\b(?:return|typeof|void|await|yield|delete|in|of|new)\s*$/.test(before);
+  }
+  if (prev === ">") return false; // `=> {` arrow body
+  const word = /([A-Za-z_$][\w$]*)$/.exec(src.slice(Math.max(0, k - 20), k + 1))?.[1];
+  if (word && /^(?:else|try|finally|do|class|extends|interface|enum|namespace)$/.test(word)) return true;
+  const before = src.slice(Math.max(0, k - 120), k + 1);
+  return /\bclass\b[^{};]*$/.test(before) || /\bstatic\s*$/.test(before);
+}
+
 /**
  * The end (exclusive) of the regular expression literal that starts at `i`, or -1 when the `/` there is a division
  * (or the closing `/` of a tag). A literal ends on its own line; `/` inside a `[...]` class does not end it. `scan`,
@@ -53,7 +99,11 @@ export function regexEnd(src: string, i: number, scan?: RegexScan): number {
   let k = i - 1;
   while (k >= 0 && (src[k] === " " || src[k] === "\t")) k--;
   const prev = k < 0 ? "\n" : (src[k] as string);
-  if (!REGEX_AFTER.has(prev)) {
+  if (prev === ")" && closesControlParen(src, k)) {
+    // `if (x) /re/.test(y)`: a regex literal starts the statement body
+  } else if (prev === "}" && closesBlockBrace(src, k)) {
+    // `{ ... } /re/.test(y)`: a regex literal starts the next statement
+  } else if (!REGEX_AFTER.has(prev)) {
     if (!/[a-z]/.test(prev) || !REGEX_AFTER_WORD.test(src.slice(Math.max(0, k - 10), k + 1))) return -1;
   } else if (prev === ">" && src[k - 1] !== "=") return -1; // a tag or a comparison, not `=> /re/`
   let inClass = false;

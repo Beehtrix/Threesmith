@@ -461,24 +461,35 @@ function maskComponent(text: string, vue: boolean): string {
   // in a quoted attribute value. Keep the value text (its quotes get blanked) so maskStrings does not
   // erase it as a JavaScript string.
   const keep = new Uint8Array(text.length);
+  // `<!-- ... -->` comments hold no executable code, even when they spell an interpolation or a directive
+  const inComment = new Uint8Array(text.length);
+  for (const m of text.matchAll(/<!--[\s\S]*?-->/g)) {
+    const from = m.index ?? 0;
+    const to = Math.min(text.length, from + m[0].length);
+    for (let i = from; i < to; i++) inComment[i] = 1;
+  }
   for (const m of text.matchAll(/(?:^|\s)(?:v-[\w-]+(?::(?:[\w.-]+|\[[^\]]+\]))?|[:@#](?:[\w.-]+|\[[^\]]+\]))(?:\.[\w-]+)*\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
     const val = m[1] ?? m[2] ?? "";
     if (!val) continue;
     const start = (m.index ?? 0) + m[0].length - val.length - 1;
-    for (let i = start; i < start + val.length; i++) keep[i] = 1;
+    for (let i = start; i < start + val.length; i++) if (!inComment[i]) keep[i] = 1;
   }
   if (vue) {
     // Vue evaluates only `{{ ... }}` interpolations and directive values in a template, not single braces
     for (const m of text.matchAll(/\{\{([\s\S]*?)\}\}/g)) {
       const from = (m.index ?? 0) + 2;
       const to = (m.index ?? 0) + m[0].length - 2;
-      for (let i = from; i < to && i < keep.length; i++) keep[i] = 1;
+      for (let i = from; i < to && i < keep.length; i++) if (!inComment[i]) keep[i] = 1;
     }
   }
   const blank = (a: number, b: number): void => {
     let braces = 0;
     for (let i = Math.max(0, a); i < b && i < out.length; i++) {
       const ch = out[i] as string;
+      if (inComment[i]) {
+        if (ch !== "\n") out[i] = " ";
+        continue;
+      }
       if (keep[i]) continue;
       if (vue) {
         if (ch !== "\n") out[i] = " ";
@@ -2415,23 +2426,51 @@ export const SCENE_RULES: Rule[] = [
           const fn = fnIdx.at(at, true);
           return fn !== undefined && isConstructorBody(code, fn.start);
         };
-        const inStaticInit = (at: number): boolean => {
-          if (staticIdx.at(at)) return true;
-          const cls = classAt(at);
-          if (!cls) return false;
+        // Each class member's start offset and whether it is `static`, indexed once so a write does not rescan
+        // the class body from its opening brace.
+        const classMemberStatic = new Map<Block, { start: number; isStatic: boolean }[]>();
+        for (const cls of blocks) {
+          if (!isClassBlock(code, cls.start)) continue;
+          const bounds: number[] = [cls.start + 1];
           let depth = 0;
-          let memberStart = cls.start + 1;
-          for (let i = cls.start + 1; i < at; i++) {
+          for (let i = cls.start + 1; i < cls.end; i++) {
             const c = code[i];
             if (c === "(" || c === "[" || c === "{") depth++;
             else if (c === ")" || c === "]" || c === "}") {
               depth--;
-              if (c === "}" && depth === 0) memberStart = i + 1;
-            } else if (depth === 0 && (c === ";" || (c === "\n" && !expressionContinuesLine(code, i)))) memberStart = i + 1;
+              if (c === "}" && depth === 0) bounds.push(i + 1);
+            } else if (depth === 0 && (c === ";" || (c === "\n" && !expressionContinuesLine(code, i)))) bounds.push(i + 1);
           }
-          return /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*static\b/.test(
-            code.slice(memberStart, at),
-          );
+          const segs: { start: number; isStatic: boolean }[] = [];
+          for (let i = 0; i < bounds.length; i++) {
+            const start = bounds[i] as number;
+            const end = i + 1 < bounds.length ? (bounds[i + 1] as number) : cls.end;
+            segs.push({
+              start,
+              isStatic: /^\s*(?:(?:public|private|protected|readonly|declare|override|abstract|accessor)\s+)*static\b/.test(
+                code.slice(start, end),
+              ),
+            });
+          }
+          classMemberStatic.set(cls, segs);
+        }
+        const inStaticInit = (at: number): boolean => {
+          if (staticIdx.at(at)) return true;
+          const cls = classAt(at);
+          if (!cls) return false;
+          const segs = classMemberStatic.get(cls);
+          if (!segs) return false;
+          let lo = 0;
+          let hi = segs.length - 1;
+          let k = -1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if ((segs[mid] as { start: number }).start <= at) {
+              k = mid;
+              lo = mid + 1;
+            } else hi = mid - 1;
+          }
+          return k >= 0 && (segs[k] as { isStatic: boolean }).isStatic;
         };
         const thisIsInstanceI = (at: number): boolean => {
           const chain = blockIdx.chain(at);
@@ -2464,8 +2503,7 @@ export const SCENE_RULES: Rule[] = [
         for (const at of [...params.ordinary.keys()].sort((a, b) => a - b)) {
           const name = /^[\w$]+/.exec(code.slice(at))?.[0];
           if (!name || !boxNames.has(name)) continue;
-          // keep the whole-word match the per-name scan used (a rest parameter starts after a dot)
-          if (at > 0 && /[\w$.]/.test(code[at - 1] as string)) continue;
+          // the parameter index already parsed the name; a rest parameter (`...box`, `{ ...box }`) follows `...`
           if (/[\w$]/.test(code[at + name.length] ?? "")) continue;
           const list = paramSites.get(name) ?? [];
           list.push({ at, rhsAt: params.defaults.get(at) ?? at + name.length });
@@ -2549,21 +2587,45 @@ export const SCENE_RULES: Rule[] = [
           catchByName.set(c.name, list);
         }
         const shadowSitesByName = new Map<string, { at: number; hoisted: boolean; scope: Block }[]>();
-        const addShadowSite = (name: string, at: number, hoisted: boolean): void => {
+        const addShadowSite = (name: string, at: number, hoisted: boolean, scope: Block = scopeAtI(at)): void => {
           if (!boxNames.has(name)) return;
           const list = shadowSitesByName.get(name) ?? [];
-          list.push({ at, hoisted, scope: scopeAtI(at) });
+          list.push({ at, hoisted, scope });
           shadowSitesByName.set(name, list);
         };
         for (const m of code.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
           const idx = m.index ?? 0;
-          if (!/(?:^|[;{}\n])\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?$/.test(code.slice(Math.max(0, idx - 80), idx))) continue;
-          addShadowSite(m[1] as string, idx, true);
+          const name = m[1] as string;
+          const declaration = /(?:^|[;{}\n])\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?$/.test(code.slice(Math.max(0, idx - 80), idx));
+          if (declaration) {
+            addShadowSite(name, idx, true);
+            continue;
+          }
+          // a named function expression binds its name inside its own body only
+          const open = idx + m[0].length - 1;
+          const close = closeOf(code, open);
+          if (close < 0 || !boxNames.has(name)) continue;
+          let scope: Block | undefined;
+          for (const b of blocks) {
+            if (b.start > close && isFunctionScopeBlock(code, b.start) && (!scope || b.start < scope.start)) scope = b;
+          }
+          if (scope) addShadowSite(name, idx, true, scope);
         }
         for (const m of code.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)(?=\s*(?:\{|extends\b))/g)) {
           const idx = m.index ?? 0;
-          if (!/(?:^|[;{}\n])\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?$/.test(code.slice(Math.max(0, idx - 80), idx))) continue;
-          addShadowSite(m[1] as string, idx, false);
+          const name = m[1] as string;
+          const declaration = /(?:^|[;{}\n])\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?$/.test(code.slice(Math.max(0, idx - 80), idx));
+          if (declaration) {
+            addShadowSite(name, idx, false);
+            continue;
+          }
+          // a named class expression binds its name inside its own class body only
+          if (!boxNames.has(name)) continue;
+          let scope: Block | undefined;
+          for (const b of blocks) {
+            if (b.start > idx && isClassBlock(code, b.start) && (!scope || b.start < scope.start)) scope = b;
+          }
+          if (scope) addShadowSite(name, idx, false, scope);
         }
         const thisAssignsByName = new Map<string, AssignSite[]>();
         for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*(&&=|\|\|=|\?\?=|=)(?![=>])/g)) {

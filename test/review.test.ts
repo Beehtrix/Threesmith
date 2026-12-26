@@ -1170,6 +1170,47 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(hits("let box = new THREE.Box3();\nbox = box.getSize();\nbox.getSize();\n").map((f) => f.line)).toEqual([4]);
   });
 
+  it("indexes static member contexts for many constructor writes", () => {
+    let writes = "";
+    for (let i = 0; i < 8000; i++) writes += "  this.box = new THREE.Box3();\n";
+    const started = performance.now();
+    expect(hits(`class B {\n  constructor() {\n${writes}  }\n}\n`)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("keeps rest parameters as local array shadows", () => {
+    expect(hits("const box = new THREE.Box3();\nfunction read(...box) { return box.getSize?.(); }\nread();\n")).toEqual([]);
+  });
+
+  it("ignores interpolations and directives inside HTML comments", () => {
+    const script =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      "  <!-- {{ mesh.getWorldPosition() }} -->\n" +
+      "  <p>ok</p>\n" +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    const svelte = "<script>\n" + script + "</script>\n<!-- {mesh.getWorldPosition()} -->\n<p>ok</p>\n";
+    expect(reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("ignores regex literals after control conditions and blocks", () => {
+    expect(hits("if (true) /mesh.getWorldPosition()/.test('x');\n")).toEqual([]);
+    expect(hits("{ const x = 1; } /mesh.getWorldPosition()/.test('x');\n")).toEqual([]);
+  });
+
+  it("scopes names of function and class expressions to their own bodies", () => {
+    const cls =
+      "const box = new THREE.Box3();\n" +
+      "const B = class box { static getSize() { return 1; } static read() { return box.getSize(); } };\n" +
+      "B.read();\n";
+    expect(hits(cls)).toEqual([]);
+    const fn = "const box = new THREE.Box3();\nconst f = function box() { return box.getSize?.(); };\nf();\n";
+    expect(hits(fn)).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
