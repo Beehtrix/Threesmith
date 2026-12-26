@@ -132,9 +132,18 @@ function scriptOnly(text: string): string {
     for (let i = Math.max(0, a); i < b && i < out.length; i++) if (out[i] !== "\n") out[i] = " ";
   };
   const lower = text.toLowerCase();
+  // `<!-- ... -->` comments hold no executable code, even when they spell a `<script>` tag
+  const inComment = new Uint8Array(text.length);
+  for (const m of text.matchAll(/<!--[\s\S]*?-->/g)) {
+    const from = m.index ?? 0;
+    const to = Math.min(text.length, from + m[0].length);
+    for (let i = from; i < to; i++) inComment[i] = 1;
+  }
   let last = 0;
   for (const m of text.matchAll(/<script\b[^>]*>/gi)) {
-    const from = (m.index ?? 0) + m[0].length;
+    const open = m.index ?? 0;
+    if (inComment[open]) continue;
+    const from = open + m[0].length;
     const to = lower.indexOf("</script", from);
     blank(last, from);
     last = to < 0 ? text.length : to;
@@ -238,11 +247,11 @@ function templateLiteralEnd(text: string, start: number, limit: number, scan?: R
   return stack.length ? -1 : i;
 }
 
-/** End of a JSX tag starting at `start` (the `<`), or -1 when it is not a tag. */
-function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
+/** Parse the head of a JSX tag at `start`: index after the name and type arguments, or -1 when it is not a tag. */
+function tagHeadEnd(text: string, start: number): { i: number; done: boolean } | -1 {
   let i = start + 1;
   if (text[i] === "/") i++;
-  if (text[i] === ">") return i + 1;
+  if (text[i] === ">") return { i: i + 1, done: true };
   if (!/[A-Za-z_$]/.test(text[i] ?? "")) return -1;
   i++;
   while (i < text.length && /[\w$.:-]/.test(text[i] as string)) i++;
@@ -252,27 +261,105 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
     if (end < 0) return -1;
     i = end;
   }
-  let braces = 0;
+  return { i, done: false };
+}
+
+const tagEndCache: { text: string; ends: Map<number, number> }[] = [];
+
+function cachedTagEnd(text: string, start: number): number | undefined {
+  for (const c of tagEndCache) if (c.text === text) return c.ends.get(start);
+  return undefined;
+}
+
+function storeTagEnd(text: string, start: number, end: number): void {
+  let entry = tagEndCache.find((c) => c.text === text);
+  if (!entry) {
+    entry = { text, ends: new Map() };
+    tagEndCache.unshift(entry);
+    if (tagEndCache.length > 4) tagEndCache.pop();
+  }
+  entry.ends.set(start, end);
+}
+
+/**
+ * End of a JSX tag starting at `start` (the `<`), or -1 when it is not a tag. Nested JSX tags inside `{...}`
+ * attribute expressions are parsed on an explicit stack in the same pass, so each nested endpoint is recorded
+ * once for later attribute scans instead of being reparsed from every level.
+ */
+function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
+  const cached = cachedTagEnd(text, start);
+  if (cached !== undefined) return cached;
+  const head = tagHeadEnd(text, start);
+  if (head === -1) {
+    storeTagEnd(text, start, -1);
+    return -1;
+  }
+  if (head.done) {
+    storeTagEnd(text, start, head.i);
+    return head.i;
+  }
+  type TagFrame = { start: number; braces: number };
+  const stack: TagFrame[] = [{ start, braces: 0 }];
+  let i = head.i;
+  // a nested candidate that turns out not to be a tag is skipped like an ordinary `<` in the parent expression
+  const failed = (): boolean => {
+    if (stack.length === 1) return true;
+    const frame = stack.pop() as TagFrame;
+    i = frame.start + 1;
+    return false;
+  };
   while (i < text.length) {
+    const top = stack[stack.length - 1] as TagFrame;
     const c = text[i] as string;
-    if (braces === 0 && (c === '"' || c === "'")) {
-      // a quoted attribute value may hold `>` (or `<`) that is not the end of the tag
-      const quote = c;
-      i++;
-      // JSX attribute strings may span lines and treat backslashes literally; a newline does not end them
-      while (i < text.length && text[i] !== quote) i++;
-      if (i >= text.length) return -1;
+    if (top.braces === 0) {
+      if (c === '"' || c === "'") {
+        // a quoted attribute value may hold `>` (or `<`) that is not the end of the tag
+        const quote = c;
+        i++;
+        // JSX attribute strings may span lines and treat backslashes literally; a newline does not end them
+        while (i < text.length && text[i] !== quote) i++;
+        if (i >= text.length) {
+          if (failed()) break;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (c === "{") {
+        top.braces = 1;
+        i++;
+        continue;
+      }
+      if (c === "}") {
+        if (failed()) break;
+        continue;
+      }
+      if (c === ">") {
+        i++;
+        stack.pop();
+        storeTagEnd(text, top.start, i);
+        if (stack.length === 0) return i;
+        continue;
+      }
+      if (c === "<" || c === ";") {
+        if (failed()) break;
+        continue;
+      }
       i++;
       continue;
     }
-    if (braces > 0 && c === "`") {
+    // braces > 0: JavaScript expression inside `{...}`
+    if (c === "`") {
       // a template literal inside `{...}` may hold nested templates in its `${...}` expressions
       const end = templateLiteralEnd(text, i, text.length, scan);
-      if (end < 0) return -1;
+      if (end < 0) {
+        if (failed()) break;
+        continue;
+      }
       i = end;
       continue;
     }
-    if (braces > 0 && (c === '"' || c === "'")) {
+    if (c === '"' || c === "'") {
       // JavaScript literals inside `{...}` attribute expressions must not
       // open an attribute string or close the brace depth.
       const quote = c;
@@ -290,19 +377,22 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
       }
       continue;
     }
-    if (braces > 0 && c === "/" && text[i + 1] === "*") {
+    if (c === "/" && text[i + 1] === "*") {
       // a JavaScript comment inside `{...}` is not a regex start, even though its closing `/` looks like one
       const end = text.indexOf("*/", i + 2);
-      if (end < 0) return -1;
+      if (end < 0) {
+        if (failed()) break;
+        continue;
+      }
       i = end + 2;
       continue;
     }
-    if (braces > 0 && c === "/" && text[i + 1] === "/") {
+    if (c === "/" && text[i + 1] === "/") {
       const nl = text.indexOf("\n", i + 2);
       i = nl < 0 ? text.length : nl;
       continue;
     }
-    if (braces > 0 && c === "/") {
+    if (c === "/") {
       // a regular expression inside `{...}` may hold `}` or `>`; skip the whole literal
       const end = regexEnd(text, i, scan);
       if (end > i) {
@@ -311,20 +401,32 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
       }
     }
     if (c === "{") {
-      braces++;
+      top.braces++;
       i++;
       continue;
     }
     if (c === "}") {
-      if (braces === 0) return -1;
-      braces--;
+      top.braces--;
       i++;
       continue;
     }
-    if (braces === 0 && c === ">") return i + 1;
-    if (braces === 0 && (c === "<" || c === ";")) return -1;
+    if (c === "<") {
+      // nested JSX tag inside a `{...}` attribute expression: record its endpoint in this same pass
+      const nested = tagHeadEnd(text, i);
+      if (nested !== -1) {
+        if (nested.done) {
+          storeTagEnd(text, i, nested.i);
+          i = nested.i;
+          continue;
+        }
+        stack.push({ start: i, braces: 0 });
+        i = nested.i;
+        continue;
+      }
+    }
     i++;
   }
+  storeTagEnd(text, start, -1);
   return -1;
 }
 
@@ -1926,6 +2028,8 @@ interface BoxBinding {
   init?: "field" | "constructor";
   /** Enclosing function body, so a deferred write does not override an outer-scope call. */
   fn?: Block;
+  /** A Vue v-for or Svelte each alias: visible throughout its template scope, not only after its declaration. */
+  template?: boolean;
 }
 
 const BOX_RETURNING = new Set([
@@ -1990,6 +2094,8 @@ function isBox3Initializer(code: string, rhsAt: number): boolean {
       i = j + 1;
       continue;
     }
+    // a comma while grouping is open starts a sequence expression: the value is the last operand, not this Box3
+    if (c === "," && grouping > 0) return false;
     if (c === "!" && code[j + 1] !== "=") {
       i = j + 1;
       continue;
@@ -3561,10 +3667,15 @@ export const SCENE_RULES: Rule[] = [
             const valStart = matchStart + m[0].length - val.length - 1;
             const alias = val.split(/\s+(?:in|of)\s+/)[0] ?? val;
             const range = vueElementRange(valStart);
-            // the `in` source expression is evaluated before the alias exists, so start the scope after it
-            const hasSource = /\s+(?:in|of)\s+/.test(val);
-            const aliasStart = hasSource ? Math.max(range.start, valStart + val.length) : range.start;
-            addAliasNames(alias, valStart, aliasStart, range.end);
+            // the `in` source expression is evaluated before the alias exists; every other part of the
+            // element, including attributes written before `v-for`, is in the alias scope
+            const sep = /\s+(?:in|of)\s+/.exec(val);
+            if (sep) {
+              const srcStart = Math.min(range.end, valStart + (sep.index ?? 0) + sep[0].length);
+              const srcEnd = Math.min(range.end, valStart + val.length);
+              if (srcStart > range.start) addAliasNames(alias, valStart, range.start, srcStart);
+              if (srcEnd < range.end) addAliasNames(alias, valStart, srcEnd, range.end);
+            } else addAliasNames(alias, valStart, range.start, range.end);
           }
           for (const m of f.text.matchAll(/(?:\bv-slot(?::[\w.-]+)?|(?<![\w-])#[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
             const val = m[1] ?? m[2] ?? "";
@@ -3591,8 +3702,11 @@ export const SCENE_RULES: Rule[] = [
             addAliasNames(alias, base, m.index ?? 0, svelteEachEnd((m.index ?? 0) + m[0].length));
           }
         }
+        const seenAliases = new Set<string>();
         for (const alias of templateAliases) {
-          if (seenBinding(alias.name, alias.at)) continue;
+          const aliasKey = `${alias.name}|${alias.at}|${alias.start}|${alias.end}`;
+          if (seenAliases.has(aliasKey)) continue;
+          seenAliases.add(aliasKey);
           const list = bindingsByName.get(alias.name) ?? [];
           list.push({
             name: alias.name,
@@ -3602,6 +3716,7 @@ export const SCENE_RULES: Rule[] = [
             box: false,
             self: false,
             field: false,
+            template: true,
           });
           bindingsByName.set(alias.name, list);
           markScope(alias.name, alias.start, alias.end);
@@ -3612,6 +3727,7 @@ export const SCENE_RULES: Rule[] = [
           field: boolean;
           init?: "field" | "constructor";
           fn?: Block;
+          template?: boolean;
           entries: BoxBinding[];
         };
         const classRangeKeys = new Set(
@@ -3633,12 +3749,13 @@ export const SCENE_RULES: Rule[] = [
         const resolverFor = (list: BoxBinding[]) => {
           const groupMap = new Map<string, BoxGroup>();
           for (const b of list) {
-            const gk = `${b.start}|${b.end}|${b.fn ? b.fn.start : -1}|${b.fn ? b.fn.end : -1}|${b.field ? 1 : 0}|${b.init ?? "-"}`;
+            const gk = `${b.start}|${b.end}|${b.fn ? b.fn.start : -1}|${b.fn ? b.fn.end : -1}|${b.field ? 1 : 0}|${b.init ?? "-"}|${b.template ? 1 : 0}`;
             let g = groupMap.get(gk);
             if (!g) {
               g = { start: b.start, end: b.end, field: b.field, entries: [] };
               if (b.init) g.init = b.init;
               if (b.fn) g.fn = b.fn;
+              if (b.template) g.template = true;
               groupMap.set(gk, g);
             }
             g.entries.push(b);
@@ -3681,7 +3798,7 @@ export const SCENE_RULES: Rule[] = [
                   : callFn !== undefined && g.fn.start === callFn.start && g.fn.end === callFn.end;
               // phase and source-order limits only keep writes at or before the read
               let limitAt = Infinity;
-              if (!g.field && sameContext) limitAt = at;
+              if (!g.field && sameContext && !g.template) limitAt = at;
               if (initializerRead && g.init === "field") limitAt = Math.min(limitAt, at);
               if (constructorRead && g.init === "constructor") limitAt = Math.min(limitAt, at);
               let lo = 0;

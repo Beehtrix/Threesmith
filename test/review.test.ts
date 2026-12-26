@@ -1669,6 +1669,46 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "main.js": ctor }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([2]);
   });
 
+  it("caches nested JSX tag endpoints across attribute expressions", () => {
+    const depth = 12000;
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "export function App() {\n" +
+      "  return " + "<C x={".repeat(depth) + "<C/>" + "}/>".repeat(depth) + ";\n" +
+      "}\n";
+    const started = performance.now();
+    const findings = reviewFiles({ "App.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("applies Vue v-for aliases to attributes written before the directive", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst items = [{ getSize: () => 1 }];\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <p :title="box.getSize()" v-for="box in items" />\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("ignores script tags inside HTML comments", () => {
+    const source =
+      "<!doctype html>\n" +
+      "<!-- <script>mesh.getWorldPosition()</script> -->\n" +
+      '<script type="module">\n' +
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "mesh.getWorldPosition();\n" +
+      "</script>\n";
+    expect(reviewFiles({ "index.html": source }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([6]);
+  });
+
+  it("does not track a Box3 discarded by a grouped sequence initializer", () => {
+    const body = "const box = (new THREE.Box3(), { getSize: () => 1 });\nbox.getSize();\n";
+    expect(hits(body)).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
