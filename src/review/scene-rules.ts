@@ -500,10 +500,6 @@ function maskJsxText(text: string): string {
 function maskComponent(text: string, vue: boolean): string {
   const out = text.split("");
   const lower = text.toLowerCase();
-  // Vue bindings and directives (`:title="..."`, `v-if="..."`, `@click="..."`) hold executable JavaScript
-  // in a quoted attribute value. Keep the value text (its quotes get blanked) so maskStrings does not
-  // erase it as a JavaScript string.
-  const keep = new Uint8Array(text.length);
   // `<!-- ... -->` comments hold no executable code, even when they spell an interpolation or a directive
   const inComment = new Uint8Array(text.length);
   for (const m of text.matchAll(/<!--[\s\S]*?-->/g)) {
@@ -511,9 +507,43 @@ function maskComponent(text: string, vue: boolean): string {
     const to = Math.min(text.length, from + m[0].length);
     for (let i = from; i < to; i++) inComment[i] = 1;
   }
+  // script bodies are JavaScript, not markup: a directive spelling inside one is text, not an attribute
+  const scripts: { open: number; from: number; to: number }[] = [];
+  const inScript = new Uint8Array(text.length);
+  for (const m of text.matchAll(/<script\b[^>]*>/gi)) {
+    const open = m.index ?? 0;
+    const from = open + m[0].length;
+    const to = lower.indexOf("</script", from);
+    const end = to < 0 ? text.length : to;
+    scripts.push({ open, from, to: end });
+    for (let i = from; i < end; i++) inScript[i] = 1;
+    if (to < 0) break;
+  }
+  // Vue bindings and directives (`:title="..."`, `v-if="..."`, `@click="..."`) hold executable JavaScript
+  // in a quoted attribute value. Keep the value text (its quotes get blanked) so maskStrings does not
+  // erase it as a JavaScript string.
+  const keep = new Uint8Array(text.length);
+  const scan = regexScan();
+  // true only for an offset inside an actual opening or self-closing tag, not rendered text that spells a directive
+  const inOpeningTag = (at: number, end: number): boolean => {
+    if (inComment[at] || inScript[at]) return false;
+    const lt = text.lastIndexOf("<", at);
+    if (lt < 0) return false;
+    const host = jsxTagAtStart(text, lt, scan);
+    return (
+      !!host &&
+      host.name !== "" &&
+      (host.kind === "open" || host.kind === "self") &&
+      at >= host.start &&
+      end <= host.end
+    );
+  };
   for (const m of text.matchAll(/(?:^|\s)(?:v-[\w-]+(?::(?:[\w.-]+|\[[^\]]+\]))?|[:@#](?:[\w.-]+|\[[^\]]+\]))(?:\.[\w-]+)*\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
     const val = m[1] ?? m[2] ?? "";
     if (!val) continue;
+    const matchStart = m.index ?? 0;
+    const attrAt = matchStart + (m[0].length - m[0].trimStart().length);
+    if (!inOpeningTag(attrAt, matchStart + m[0].length)) continue;
     const start = (m.index ?? 0) + m[0].length - val.length - 1;
     for (let i = start; i < start + val.length; i++) if (!inComment[i]) keep[i] = 1;
   }
@@ -536,6 +566,15 @@ function maskComponent(text: string, vue: boolean): string {
       if (keep[i]) continue;
       if (vue) {
         if (ch !== "\n") out[i] = " ";
+        continue;
+      }
+      if (braces === 0 && ch === "{" && text[i + 1] === "/") {
+        // Svelte closing block marker (`{/if}`, `{/each}`): a delimiter, not JavaScript; its `/` must not
+        // open a regex literal that swallows the markup after it
+        const close = text.indexOf("}", i + 2);
+        const end = close < 0 || close >= b ? b : close + 1;
+        for (let k = i; k < end; k++) if (out[k] !== "\n") out[k] = " ";
+        i = end - 1;
         continue;
       }
       if (braces > 0 && ch !== "{" && ch !== "}") {
@@ -565,7 +604,7 @@ function maskComponent(text: string, vue: boolean): string {
           continue;
         }
         if (ch === "/") {
-          const end = regexEnd(text, i);
+          const end = regexEnd(text, i, scan);
           if (end > i && end <= b) {
             i = end - 1;
             continue;
@@ -584,19 +623,10 @@ function maskComponent(text: string, vue: boolean): string {
     }
   };
   let last = 0;
-  const scripts: { from: number; to: number }[] = [];
-  for (const m of text.matchAll(/<script\b[^>]*>/gi)) {
-    const open = m.index ?? 0;
-    const from = open + m[0].length;
-    blank(last, open);
-    blank(open, from);
-    const to = lower.indexOf("</script", from);
-    if (to < 0) {
-      last = text.length;
-      break;
-    }
-    scripts.push({ from, to });
-    last = to;
+  for (const s of scripts) {
+    blank(last, s.open);
+    blank(s.open, s.from);
+    last = s.to;
   }
   blank(last, text.length);
   // start from raw source: markup text (a URL's `//`, a JSX-looking `/*`) must not be read as a JS comment;
@@ -741,7 +771,12 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
       i++;
     }
   };
-  const patternAt = (): void => {
+  const patternAt = (depth = 0): void => {
+    // bound recursion so a hostile or unfinished pattern (`[[[[...`) cannot exhaust the stack
+    if (depth > 64) {
+      i = n;
+      return;
+    }
     ws();
     const c = pattern[i];
     if (c === "{") {
@@ -768,7 +803,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
           ws();
           if (pattern[i] === ":") {
             i++;
-            patternAt();
+            patternAt(depth + 1);
           } else if (key) out.push(key);
           ws();
           if (pattern[i] === "=") {
@@ -789,7 +824,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
       ws();
       while (i < n && pattern[i] !== close) {
         const before = i;
-        patternAt();
+        patternAt(depth + 1);
         ws();
         if (pattern[i] === "=") {
           i++;
@@ -803,7 +838,7 @@ function bindingIdentifiers(pattern: string): { name: string; at: number }[] {
       if (pattern[i] === close) i++;
     } else if (pattern.startsWith("...", i)) {
       i += 3;
-      patternAt();
+      patternAt(depth + 1);
     } else {
       const id = ident();
       if (id) out.push(id);

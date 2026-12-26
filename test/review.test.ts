@@ -1419,6 +1419,40 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
   });
 
+  it("bounds template binding pattern parsing for deep unfinished brackets", () => {
+    const script = "import * as THREE from 'three';\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <Child v-slot="' + "[".repeat(8000) + '" />\n' +
+      "</template>\n";
+    expect(() => reviewFiles({ "App.vue": vue })).not.toThrow();
+  });
+
+  it("extracts Svelte template expressions in linear time", () => {
+    const script = "import * as THREE from 'three';\n";
+    const svelte = "<script>\n" + script + "</script>\n" + "{" + "(/[".repeat(32000);
+    const started = performance.now();
+    reviewFiles({ "App.svelte": svelte });
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("blanks Svelte closing block markers before scanning regex literals", () => {
+    const script = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const ifBlock = "<script>\n" + script + "</script>\n{#if true}ok{/if}<p>{mesh.getWorldPosition()}</p>\n";
+    expect(reviewFiles({ "App.svelte": ifBlock }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([5]);
+    const eachBlock = "<script>\n" + script + "</script>\n{#each [1] as n}ok{/each}<p>{mesh.getWorldPosition()}</p>\n";
+    expect(reviewFiles({ "App.svelte": eachBlock }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([5]);
+  });
+
+  it("keeps directive extraction to real opening-tag attributes", () => {
+    const script = "import * as THREE from 'three';\nconst mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n";
+    const vue =
+      "<script setup>\n" + script + "</script>\n<template>\n" +
+      '  <p>Use v-if="mesh.getWorldPosition()"</p>\n' +
+      "</template>\n";
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {
