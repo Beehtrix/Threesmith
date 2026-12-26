@@ -174,6 +174,70 @@ function skipAngleGroup(text: string, at: number): number {
   return -1;
 }
 
+/** End (exclusive) of the template literal starting at `start` (the backtick), or -1 when it never closes. */
+function templateLiteralEnd(text: string, start: number, limit: number, scan?: RegexScan): number {
+  const stack: ("t" | number)[] = ["t"];
+  let i = start + 1;
+  while (i < limit && stack.length) {
+    const top = stack[stack.length - 1] as "t" | number;
+    const c = text[i] as string;
+    if (top === "t") {
+      if (c === "\\") i += 2;
+      else if (c === "`") {
+        stack.pop();
+        i++;
+      } else if (c === "$" && text[i + 1] === "{") {
+        stack.push(1);
+        i += 2;
+      } else i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const quote = c;
+      i++;
+      while (i < limit) {
+        if (text[i] === "\\") i += 2;
+        else if (text[i] === quote) {
+          i++;
+          break;
+        } else if (text[i] === "\n") break;
+        else i++;
+      }
+      continue;
+    }
+    if (c === "`") {
+      stack.push("t");
+      i++;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 || nl > limit ? limit : nl;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0 || close + 2 > limit) return -1;
+      i = close + 2;
+      continue;
+    }
+    if (c === "/") {
+      const end = regexEnd(text, i, scan);
+      if (end > i) {
+        i = end;
+        continue;
+      }
+    }
+    if (c === "{") stack[stack.length - 1] = top + 1;
+    else if (c === "}") {
+      if (top === 1) stack.pop();
+      else stack[stack.length - 1] = top - 1;
+    }
+    i++;
+  }
+  return stack.length ? -1 : i;
+}
+
 /** End of a JSX tag starting at `start` (the `<`), or -1 when it is not a tag. */
 function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
   let i = start + 1;
@@ -201,7 +265,14 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
       i++;
       continue;
     }
-    if (braces > 0 && (c === '"' || c === "'" || c === "`")) {
+    if (braces > 0 && c === "`") {
+      // a template literal inside `{...}` may hold nested templates in its `${...}` expressions
+      const end = templateLiteralEnd(text, i, text.length, scan);
+      if (end < 0) return -1;
+      i = end;
+      continue;
+    }
+    if (braces > 0 && (c === '"' || c === "'")) {
       // JavaScript literals inside `{...}` attribute expressions must not
       // open an attribute string or close the brace depth.
       const quote = c;
@@ -211,7 +282,7 @@ function jsxTagEnd(text: string, start: number, scan?: RegexScan): number {
         else if (text[i] === quote) {
           i++;
           break;
-        } else if (quote !== "`" && text[i] === "\n") {
+        } else if (text[i] === "\n") {
           break;
         } else {
           i++;
@@ -277,16 +348,42 @@ function jsxTagAtStart(text: string, start: number, scan?: RegexScan): JsxTag | 
   return { start, end, kind: closing ? "close" : self ? "self" : "open", name };
 }
 
-/** The tag whose range contains `at`, if any: searches past `<` characters inside attribute values. */
-function tagContaining(text: string, at: number, scan?: RegexScan): JsxTag | undefined {
-  let lt = text.lastIndexOf("<", at);
-  while (lt >= 0) {
+const tagRangeCache: { text: string; tags: JsxTag[] }[] = [];
+
+/** Every JSX tag range in `text`, in source order, built once and cached by text. */
+function tagRangesOf(text: string, scan?: RegexScan): JsxTag[] {
+  for (const c of tagRangeCache) if (c.text === text) return c.tags;
+  const tags: JsxTag[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const lt = text.indexOf("<", pos);
+    if (lt < 0) break;
     const tag = jsxTagAtStart(text, lt, scan);
-    if (tag && tag.start <= at && at < tag.end) return tag;
-    if (lt === 0) break;
-    lt = text.lastIndexOf("<", lt - 1);
+    if (tag) {
+      tags.push(tag);
+      pos = tag.end;
+    } else pos = lt + 1;
   }
-  return undefined;
+  tagRangeCache.unshift({ text, tags });
+  if (tagRangeCache.length > 4) tagRangeCache.pop();
+  return tags;
+}
+
+/** The tag whose range contains `at`, if any: a binary search over the cached tag ranges. */
+function tagContaining(text: string, at: number, scan?: RegexScan): JsxTag | undefined {
+  const tags = tagRangesOf(text, scan);
+  let lo = 0;
+  let hi = tags.length - 1;
+  let k = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if ((tags[mid] as JsxTag).start <= at) {
+      k = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  const tag = k >= 0 ? (tags[k] as JsxTag) : undefined;
+  return tag && at < tag.end ? tag : undefined;
 }
 
 /** True when `<...>` at `start` is a TypeScript type-argument or type-parameter list, not JSX. */
@@ -3067,6 +3164,77 @@ export const SCENE_RULES: Rule[] = [
           callsByName.set(name, list);
         }
         const bindingsByName = new Map<string, BoxBinding[]>();
+        // prior writes indexed by scope and function for `??=`/`||=`, so a long history is not rescanned
+        type LogicalGroup = { end: number; fn?: Block; entries: BoxBinding[] };
+        const logicalIndexByKey = new Map<string, { active: LogicalGroup[]; byKey: Map<string, LogicalGroup> }>();
+        const logicalWhen = (b: BoxBinding): number => b.applyAt ?? b.at;
+        const indexLogicalBinding = (key: string, b: BoxBinding): void => {
+          if (b.field) return;
+          let idx = logicalIndexByKey.get(key);
+          if (!idx) {
+            idx = { active: [], byKey: new Map() };
+            logicalIndexByKey.set(key, idx);
+          }
+          const fn = b.fn;
+          const gk = `${b.start}|${b.end}|${fn ? fn.start : -1}|${fn ? fn.end : -1}`;
+          let g = idx.byKey.get(gk);
+          if (!g) {
+            g = { end: fn ? Math.min(b.end, fn.end) : b.end, entries: [] };
+            if (fn) g.fn = fn;
+            idx.byKey.set(gk, g);
+            idx.active.push(g);
+          }
+          const arr = g.entries;
+          const w = logicalWhen(b);
+          if (arr.length === 0 || w >= logicalWhen(arr[arr.length - 1] as BoxBinding)) arr.push(b);
+          else {
+            let lo = 0;
+            let hi = arr.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (logicalWhen(arr[mid] as BoxBinding) <= w) lo = mid + 1;
+              else hi = mid;
+            }
+            arr.splice(lo, 0, b);
+          }
+        };
+        const priorLogicalBox = (key: string, at: number, callFn: Block | undefined): boolean => {
+          const idx = logicalIndexByKey.get(key);
+          if (!idx) return false;
+          if (idx.active.some((g) => g.end < at)) idx.active = idx.active.filter((g) => g.end >= at);
+          let best: BoxBinding | undefined;
+          for (const g of idx.active) {
+            const sameContext =
+              g.fn === undefined
+                ? callFn === undefined
+                : callFn !== undefined && g.fn.start === callFn.start && g.fn.end === callFn.end;
+            const arr = g.entries;
+            let cand: BoxBinding | undefined;
+            if (sameContext) {
+              let lo = 0;
+              let hi = arr.length - 1;
+              let k = -1;
+              while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (logicalWhen(arr[mid] as BoxBinding) <= at) {
+                  k = mid;
+                  lo = mid + 1;
+                } else hi = mid - 1;
+              }
+              if (k >= 0) cand = arr[k] as BoxBinding;
+            } else cand = arr[arr.length - 1] as BoxBinding;
+            if (!cand) continue;
+            if (!best) {
+              best = cand;
+              continue;
+            }
+            const spanCand = cand.end - cand.start;
+            const spanBest = best.end - best.start;
+            if (spanCand < spanBest) best = cand;
+            else if (spanCand === spanBest && logicalWhen(cand) > logicalWhen(best)) best = cand;
+          }
+          return best?.box === true;
+        };
         const bindingOffsets = new Map<string, Set<number>>();
         // scope keys (start|end) already seen for a name, so a same-scope redeclaration is found in O(1)
         const bindingScopes = new Map<string, Set<string>>();
@@ -3133,29 +3301,8 @@ export const SCENE_RULES: Rule[] = [
                 }
               }
             } else {
-              // same execution-context filter as the read resolver: a write inside a deferred function does not
-              // become the value that `??=`/`||=` keeps just because its source offset is earlier
-              const callFn = functionScopeAt(at);
-              let bestPrev: BoxBinding | undefined;
-              for (const b of bindingsByName.get(key) ?? []) {
-                if (b.field) continue;
-                if (!(b.start <= at && at <= b.end)) continue;
-                if (b.fn && (at < b.fn.start || at > b.fn.end)) continue;
-                const sameContext =
-                  b.fn === undefined
-                    ? callFn === undefined
-                    : callFn !== undefined && b.fn.start === callFn.start && b.fn.end === callFn.end;
-                if (sameContext && (b.applyAt ?? b.at) > at) continue;
-                if (!bestPrev) {
-                  bestPrev = b;
-                  continue;
-                }
-                const spanB = b.end - b.start;
-                const spanBest = bestPrev.end - bestPrev.start;
-                if (spanB < spanBest) bestPrev = b;
-                else if (spanB === spanBest && (b.applyAt ?? b.at) > (bestPrev.applyAt ?? bestPrev.at)) bestPrev = b;
-              }
-              keepsBox = bestPrev?.box === true;
+              // same execution-context filter as the read resolver, answered from the scope index
+              keepsBox = priorLogicalBox(key, at, functionScopeAt(at));
             }
           }
           const isBox = (op === "=" && hasInit && isBox3Initializer(code, rhsAt)) || keepsBox;
@@ -3231,6 +3378,7 @@ export const SCENE_RULES: Rule[] = [
           list.push(binding);
           bindingsByName.set(key, list);
           markScope(key, binding.start, binding.end);
+          if (!self) indexLogicalBinding(key, binding);
         };
         const addShadow = (name: string, at: number, hoisted: boolean, scope: Block): void => {
           if (seenBinding(name, at)) return;
@@ -3253,6 +3401,7 @@ export const SCENE_RULES: Rule[] = [
           list.push(binding);
           bindingsByName.set(name, list);
           markScope(name, binding.start, binding.end);
+          indexLogicalBinding(name, binding);
         };
         for (const n of boxNames) {
           const ops: { at: number; run: () => void }[] = [];
@@ -3313,20 +3462,19 @@ export const SCENE_RULES: Rule[] = [
           return { start: tag.start, end: code.length };
         };
         const svelteEachEnd = (from: number): number => {
-          let depth = 1;
-          let pos = from;
-          while (pos < f.text.length) {
-            const open = f.text.indexOf("{#each", pos);
-            const close = f.text.indexOf("{/each}", pos);
-            if (close < 0) return code.length;
-            if (open >= 0 && open < close) {
-              depth++;
-              pos = open + 6;
-            } else {
-              depth--;
-              pos = close + 7;
-              if (depth === 0) return pos;
-            }
+          // the each-item alias is in scope only in the repeated branch, so the scope ends at a top-level
+          // `{:else}` (and before the closing `{/each}`)
+          let nested = 0;
+          const marker = /\{[#/:][^}]*\}/g;
+          marker.lastIndex = from;
+          let m: RegExpExecArray | null;
+          while ((m = marker.exec(f.text))) {
+            const tag = m[0];
+            if (tag.startsWith("{#")) nested++;
+            else if (tag.startsWith("{/")) {
+              if (nested === 0) return m.index + tag.length;
+              nested--;
+            } else if (tag.startsWith("{:") && nested === 0) return m.index;
           }
           return code.length;
         };

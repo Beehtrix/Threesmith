@@ -1546,6 +1546,55 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([7]);
   });
 
+  it("indexes prior logical-assignment values by scope and execution context", () => {
+    let body = "let box = new THREE.Box3();\n";
+    for (let i = 0; i < 32000; i++) body += "box ??= null;\n";
+    const started = performance.now();
+    expect(hits(body)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("indexes containing Vue tags for many directives in one tag", () => {
+    let attrs = "";
+    for (let i = 0; i < 16000; i++) attrs += ` :p${i}="1"`;
+    const vue =
+      "<script setup>\n" + head + "const x = 2;\n" + "</script>\n<template>\n" +
+      `  <div${attrs}>ok</div>\n` +
+      "</template>\n";
+    const started = performance.now();
+    expect(reviewFiles({ "App.vue": vue }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("does not treat rendered text after a nested template in a JSX attribute as code", () => {
+    const rendered =
+      head + "const ui = <p title={`${`}`}`}>mesh.getWorldPosition()</p>;\n";
+    expect(reviewFiles({ "ui.jsx": rendered }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    const live = head + "const ui = <p title={`${`${mesh.getWorldPosition()}`}`}>x</p>;\n";
+    expect(reviewFiles({ "ui.jsx": live }).findings.filter((f) => f.rule === "missing-target-arg").map((f) => f.line)).toEqual([3]);
+  });
+
+  it("ends Svelte each-alias scopes before the else branch", () => {
+    const script = "import * as THREE from 'three';\nconst box = new THREE.Box3();\nconst items = [];\n";
+    const svelte =
+      "<script>\n" + script + "</script>\n" + "{#each items as box}{box.getSize()}{:else}{box.getSize()}{/each}\n";
+    const findings = reviewFiles({ "App.svelte": svelte }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings.map((f) => f.line)).toEqual([6]);
+    const nested =
+      "<script>\n" + script + "</script>\n" +
+      "{#each items as box}{#if x}{box.getSize()}{:else}{box.getSize()}{/if}{/each}\n";
+    expect(reviewFiles({ "App.svelte": nested }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("uses JavaScript identifier boundaries for control keywords", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "function $if() { return 4; }\n" +
+      "const n = $if() / 2 /* renderer.outputEncoding = THREE.sRGBEncoding; */;\n";
+    const findings = reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "output-encoding");
+    expect(findings).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

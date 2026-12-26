@@ -86,7 +86,7 @@ function braceOpensBlock(src: string, open: number, match: Int32Array): boolean 
     const paren = match[k] as number;
     if (paren < 0) return false;
     const before = src.slice(Math.max(0, paren - 30), paren);
-    if (/\b(?:if|while|for(?:\s+await)?|with|switch|catch)\s*$/.test(before)) return true;
+    if (/(?:^|[^\w$.?#])(?:if|while|for(?:\s+await)?|with|switch|catch)\s*$/.test(before)) return true;
     // a function or method signature: `function f() {`, `m() {`, `constructor() {`
     const p = paren - 1;
     if (p < 0 || !/[A-Za-z_$)\]]/.test(src[p] as string)) return false;
@@ -227,11 +227,8 @@ function delimiterIndex(src: string): DelimiterIndex {
       // `.with(` and `?.with(` are method calls, not the `with` statement
       let isControl = false;
       if (c === "(") {
-        const kw = /\b(?:if|while|for(?:\s+await)?|with)\s*$/.exec(src.slice(Math.max(0, i - 20), i));
-        if (kw) {
-          const before = i - kw[0].length - 1;
-          isControl = before < 0 || (src[before] !== "." && src[before] !== "?" && src[before] !== "#");
-        }
+        // a JavaScript identifier boundary, not `\b`: `$if(` is a function call, and `.with(` is a method
+        isControl = /(?:^|[^\w$.?#])(?:if|while|for(?:\s+await)?|with)\s*$/.test(src.slice(Math.max(0, i - 20), i));
       }
       const isBlock = c === "{" && braceOpensBlock(src, i, match);
       push({ open: i, ch: c, control: isControl, block: isBlock, dead: false });
