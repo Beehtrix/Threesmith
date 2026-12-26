@@ -1347,6 +1347,30 @@ describe("missing-target-arg: strings and chained calls", () => {
     expect(reviewFiles({ "App.vue": commented }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
   });
 
+  it("indexes catch bodies so many try/catch statements stay fast", () => {
+    const source = "import * as THREE from 'three';\n" + "try { work(); } catch (error) {}\n".repeat(16000);
+    const started = performance.now();
+    const findings = reviewFiles({ "main.js": source }).findings.filter((f) => f.rule === "missing-target-arg");
+    expect(findings).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("stays stack-safe on deeply nested template interpolations", () => {
+    const source = "import * as THREE from 'three';\n" + "`${".repeat(4000);
+    expect(() => reviewFiles({ "view.jsx": source })).not.toThrow();
+    expect(reviewFiles({ "view.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
+  it("skips a JavaScript comment between the assignment and a JSX start", () => {
+    const source =
+      "import * as THREE from 'three';\n" +
+      "const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());\n" +
+      "const ui = /* label */ <p>mesh.getWorldPosition()</p>;\n";
+    expect(reviewFiles({ "ui.jsx": source }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+    const relation = "import * as THREE from 'three';\nconst a = 1, b = 2;\nconst ok = a /* c */ < b;\n";
+    expect(reviewFiles({ "rel.jsx": relation }).findings.filter((f) => f.rule === "missing-target-arg")).toEqual([]);
+  });
+
 });
 
 describe("shader-uniform-assign right-hand sides", () => {

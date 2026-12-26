@@ -290,7 +290,16 @@ function isTypeArgumentList(text: string, start: number, tag: JsxTag): boolean {
 /** True when `<...>` at `start` begins a JSX element in expression position, not a relational comparison. */
 function jsxStartContext(text: string, start: number): boolean {
   let k = start - 1;
-  while (k >= 0 && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k--;
+  for (;;) {
+    while (k >= 0 && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k--;
+    if (k > 0 && text[k] === "/" && text[k - 1] === "*") {
+      const open = text.lastIndexOf("/*", k - 2);
+      if (open < 0) break;
+      k = open - 1;
+      continue;
+    }
+    break;
+  }
   if (k < 0) return true;
   const c = text[k] as string;
   if (c === "\n" || "{};,:=(!?&|~+-*[".includes(c)) return true;
@@ -321,9 +330,12 @@ function maskJsxText(text: string): string {
     }
     return i;
   };
-  let scanJs: (start: number, limit: number, stopAtBrace: boolean) => number;
-  let scanTemplate: (at: number, limit: number) => number;
-  const scanTagAttrs = (tag: JsxTag): void => {
+  type ScanStep =
+    | { kind: "js"; start: number; limit: number; stopAtBrace: boolean }
+    | { kind: "template"; start: number; limit: number }
+    | { kind: "attrs"; tag: JsxTag };
+  type ScanGen = Generator<ScanStep, number, number>;
+  function* scanTagAttrs(tag: JsxTag): ScanGen {
     // blank the tag and attribute syntax (names, `=`, quotes and their values) so a prop like `box={box}`
     // is not read as a lexical assignment; keep `{...}` expression containers executable
     let j = tag.start;
@@ -342,15 +354,16 @@ function maskJsxText(text: string): string {
         continue;
       }
       if (c === "{") {
-        const next = scanJs(j + 1, stop, true);
+        const next = yield { kind: "js", start: j + 1, limit: stop, stopAtBrace: true };
         j = next > j ? next : j + 1;
         continue;
       }
       blank(j);
       j++;
     }
-  };
-  scanJs = (start: number, limit: number, stopAtBrace: boolean): number => {
+    return j;
+  }
+  function* scanJs(start: number, limit: number, stopAtBrace: boolean): ScanGen {
     let i = start;
     let depth = stopAtBrace ? 1 : 0;
     const openNames = new Map<string, number>();
@@ -360,14 +373,14 @@ function maskJsxText(text: string): string {
       const c = text[i] as string;
       if (textMode) {
         if (c === "{") {
-          i = scanJs(i + 1, limit, true);
+          i = yield { kind: "js", start: i + 1, limit, stopAtBrace: true };
           continue;
         }
         if (c === "<") {
           const tag = jsxTagAtStart(text, i, regexes);
           // already inside JSX text: a `<` starts a tag, never a JavaScript type-argument list
           if (tag) {
-            scanTagAttrs(tag);
+            yield { kind: "attrs", tag };
             if (tag.kind === "open") {
               openNames.set(tag.name, (openNames.get(tag.name) ?? 0) + 1);
               open++;
@@ -404,7 +417,7 @@ function maskJsxText(text: string): string {
         continue;
       }
       if (c === "`") {
-        i = scanTemplate(i, limit);
+        i = yield { kind: "template", start: i, limit };
         continue;
       }
       if (c === "/") {
@@ -425,12 +438,12 @@ function maskJsxText(text: string): string {
         const tag = jsxTagAtStart(text, i, regexes);
         if (tag && jsxStartContext(text, i) && !isTypeArgumentList(text, i, tag)) {
           if (tag.kind === "self") {
-            scanTagAttrs(tag);
+            yield { kind: "attrs", tag };
             i = tag.end;
             continue;
           }
           if (tag.kind === "open") {
-            scanTagAttrs(tag);
+            yield { kind: "attrs", tag };
             openNames.set(tag.name, (openNames.get(tag.name) ?? 0) + 1);
             open++;
             textMode = true;
@@ -442,23 +455,44 @@ function maskJsxText(text: string): string {
       i++;
     }
     return i;
-  };
+  }
   // template interpolation expressions run JavaScript (and JSX), so scan them with the JSX-aware scanner;
   // template text stays as is and is blanked later by `maskStrings`
-  scanTemplate = (at: number, limit: number): number => {
+  function* scanTemplate(at: number, limit: number): ScanGen {
     let i = at + 1;
     while (i < limit) {
       const c = text[i] as string;
       if (c === "\\") i += 2;
       else if (c === "`") return i + 1;
       else if (c === "$" && text[i + 1] === "{") {
-        const next = scanJs(i + 2, limit, true);
+        const next = yield { kind: "js", start: i + 2, limit, stopAtBrace: true };
         i = next > i + 2 ? next : i + 2;
       } else i++;
     }
     return i;
-  };
-  scanJs(0, text.length, false);
+  }
+  // an explicit generator stack keeps deeply nested interpolations off the call stack
+  const make = (step: ScanStep): ScanGen =>
+    step.kind === "js"
+      ? scanJs(step.start, step.limit, step.stopAtBrace)
+      : step.kind === "template"
+        ? scanTemplate(step.start, step.limit)
+        : scanTagAttrs(step.tag);
+  const stack: ScanGen[] = [];
+  let cur = make({ kind: "js", start: 0, limit: text.length, stopAtBrace: false });
+  let sent = 0;
+  for (;;) {
+    const r = cur.next(sent);
+    if (r.done) {
+      if (stack.length === 0) break;
+      cur = stack.pop() as ScanGen;
+      sent = r.value;
+    } else {
+      stack.push(cur);
+      cur = make(r.value);
+      sent = 0;
+    }
+  }
   return out.join("");
 }
 
@@ -2566,7 +2600,7 @@ export const SCENE_RULES: Rule[] = [
           const close = closeOf(code, open);
           if (close < 0) continue;
           const bodyStart = skipSpace(code, close + 1);
-          const scope = blocks.find((b) => b.start === bodyStart);
+          const scope = blockAtStart(blocks, bodyStart);
           if (!scope) continue;
           const found = new Map<number, Block>();
           const patternStart = skipSpace(code, open + 1);
